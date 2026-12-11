@@ -11,8 +11,12 @@ export function getDb(): DB {
   if (globalForDb.__smartclinicDb) return globalForDb.__smartclinicDb;
 
   const url = process.env.DATABASE_URL || "file:./db/custom.db";
-  const file = url.replace(/^file:/, "");
-  const abs = path.resolve(process.cwd(), file);
+  let abs = path.resolve(process.cwd(), url.replace(/^file:/, ""));
+  // Serverless hosts (Vercel) only allow writes under /tmp. The demo DB is
+  // regenerated on startup, so an ephemeral location is fine there.
+  if (process.env.VERCEL && !abs.startsWith("/tmp/")) {
+    abs = "/tmp/smartclinic/custom.db";
+  }
   fs.mkdirSync(path.dirname(abs), { recursive: true });
 
   const db = new DatabaseSync(abs);
