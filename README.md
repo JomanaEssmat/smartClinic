@@ -40,14 +40,19 @@ Access is enforced in the API routes, not only hidden in the UI.
 
 ## How the risk score works
 
-Each appointment gets a score from 0 to 100% and a band (low / medium / high) when it is booked, and again when it is rescheduled or confirmed. The score combines:
+Each appointment gets a no-show probability (0–100%) and a band (low / medium / high) when it is booked, and again when it is rescheduled or confirmed.
 
-- **Appointment:** lead time, day of week, hour, visit type (first visit or follow-up), booking channel, number of reschedules
-- **Patient history:** previous no-show rate, total visits, days since last visit
-- **Context:** the doctor's average no-show rate
-- **Engagement:** whether the patient confirmed, and how many reminders were sent
+**The model is trained on real data.** A logistic regression learned from 110,521 appointments (110,527 minus 6 invalid rows) of the public [*Medical Appointment No Shows*](https://www.kaggle.com/datasets/joniarroba/noshowappointments) dataset, validated on the most recent 20% of appointments, which it never saw in training (`npm run ml:train`, [`scripts/train-model.ts`](scripts/train-model.ts), written from scratch in TypeScript: Newton's method, ROC/PR-AUC, calibration). It uses only signals a clinic has for every booking: **lead time** and the patient's **attendance history as known at booking time**. Three clinic signals the public data lacks (confirmation, reschedules, evening slots) are added as small, documented hand-set adjustments.
 
-The model is a **logistic scoring function with hand-set weights** (`lib/ml.ts`), not a model trained on real clinic data. This keeps every score explainable: each factor's contribution is shown to the user as a plain-language reason (for example, "booked 24 days ahead + missed twice before"). Every stored score carries a model version, and thresholds are configurable in Settings.
+| On held-out appointments | ROC-AUC | PR-AUC | Calibration error | Riskiest 20% catch |
+|---|---|---|---|---|
+| No model (base rate) | 0.50 | 0.19 | — | 21% of no-shows |
+| v1, hand-set weights | 0.67 | 0.28 | 22 pt | 32% |
+| **v2, trained** | **0.70** | **0.29** | **2.6 pt** | **33%** |
+
+The main gain is honesty: v1 said "80%" where 30% happened; v2's percentages match observed rates. Age, gender and social-benefit status would add ~0.02 PR-AUC but are deliberately left out. The [model card](docs/model-card.md) has the data, weights, calibration table, the cost of each excluded signal, and the limitations (Brazilian public-clinic data from 2016: it must be re-measured on a clinic's own outcomes).
+
+Every factor is shown to staff as a plain-language reason with the percentage points it adds (for example, "booked 21 days ahead +21 · rescheduled twice +12"). Every stored score carries its model version, and the bands are configurable in Settings.
 
 Actions are always supportive, never punitive: the system never refuses a booking because of a high score, and the final decision stays with staff.
 
@@ -169,7 +174,7 @@ Every patient, doctor and appointment is synthetic. In a local database the demo
 
 ## Roadmap
 
-- Train the risk model on the public *Medical Appointment No Shows* dataset plus synthetic data, and report PR-AUC, recall at top-k and calibration
+- Retrain the risk model on a clinic's own outcomes once enough have accumulated, and re-estimate the hand-set adjustments
 - Automatic reminder sending through the WhatsApp Business API (today: one tap by reception)
 - Duplicate-patient detection
 - Automated tests (unit and end-to-end) and CI

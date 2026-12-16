@@ -236,7 +236,7 @@ export function AppointmentCard({ appointment, compact = false }: { appointment:
               <p className="mt-0.5 text-xs leading-relaxed text-ink-soft">{suggestedAction(a.riskBand)}</p>
             </div>
             <p className="mt-2 text-[9px] text-ink-muted" dir="ltr">
-              model {a.modelVersion} · calibration v1
+              model {a.modelVersion}
             </p>
           </div>
 

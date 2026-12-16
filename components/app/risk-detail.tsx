@@ -108,7 +108,7 @@ export function RiskDetail({ appointment }: { appointment: Appointment }) {
               <p className="mt-0.5 text-xs leading-relaxed text-ink-soft">{suggestedAction(a.riskBand)}</p>
             </div>
             <p className="mt-2 text-[9px] text-ink-muted" dir="ltr">
-              {a.modelVersion} · calibrated
+              {a.modelVersion}
             </p>
           </div>
 

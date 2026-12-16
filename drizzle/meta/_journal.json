@@ -29,6 +29,13 @@
       "when": 1797450972076,
       "tag": "0003_product_features",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797457305976,
+      "tag": "0004_model_v2_thresholds",
+      "breakpoints": true
     }
   ]
 }

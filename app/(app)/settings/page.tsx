@@ -10,6 +10,9 @@ import { TemplatesForm, ThresholdsForm } from "@/components/app/settings-forms";
 import { ROLE_LABEL, relativeTimeAr } from "@/lib/format";
 import { displayDateAr, todayStr } from "@/lib/time";
 import { cn } from "@/lib/utils";
+import { DEFAULT_THRESHOLDS, MODEL_SUMMARY, MODEL_VERSION } from "@/lib/ml";
+
+const MODEL_CARD_URL = "https://github.com/JomanaEssmat/smartClinic/blob/main/docs/model-card.md";
 
 export const dynamic = "force-dynamic";
 
@@ -176,7 +179,12 @@ export default async function SettingsPage({
       )}
 
       {tab === "templates" && <TemplatesForm initial={templates} />}
-      {tab === "thresholds" && <ThresholdsForm initial={thresholds} />}
+      {tab === "thresholds" && (
+        <div className="space-y-4">
+          <ThresholdsForm initial={thresholds} />
+          <ModelInfo />
+        </div>
+      )}
 
       {tab === "audit" && (
         <div className="rounded-2xl border border-line bg-white shadow-card">
@@ -229,7 +237,12 @@ export default async function SettingsPage({
 
       <div className="grid gap-3 sm:grid-cols-3">
         <InfoTile icon={<ShieldCheck className="h-4 w-4" />} label="الامتداد" value="قانون 151/2020" sub="مصمم بما يتوافق مع المبادئ — ليس اعتمادًا" />
-        <InfoTile icon={<Database className="h-4 w-4" />} label="النموذج" value="no-show-v1.3.0" sub="Shadow mode جاهز قبل التفعيل" />
+        <InfoTile
+          icon={<Database className="h-4 w-4" />}
+          label="النموذج"
+          value={MODEL_VERSION}
+          sub={`مدرّب على ${MODEL_SUMMARY.appointments.toLocaleString("en")} موعد حقيقي · ROC-AUC ${MODEL_SUMMARY.rocAuc.toFixed(2)}`}
+        />
         <InfoTile
           icon={<ScrollText className="h-4 w-4" />}
           label="آخر تدقيق"
@@ -237,6 +250,47 @@ export default async function SettingsPage({
           sub={`${auditCount} سجلًا متاحًا`}
         />
       </div>
+    </div>
+  );
+}
+
+function ModelInfo() {
+  const pct = (v: number) => `${Math.round(v * 100)}%`;
+  return (
+    <div className="rounded-2xl border border-line bg-white p-4 shadow-card">
+      <h2 className="text-sm font-semibold text-ink">عن نموذج التوقع ({MODEL_VERSION})</h2>
+      <p className="mt-1 text-[11px] leading-relaxed text-ink-muted">
+        انحدار لوجستي مدرّب على {MODEL_SUMMARY.appointments.toLocaleString("en")} موعد من بيانات عامة حقيقية، ومُختبر على
+        أحدث مواعيد لم يرها أثناء التدريب. يعتمد على مدة الحجز المسبق وسجل حضور المريض فقط — بدون سن أو نوع أو بيانات طبية.
+      </p>
+      <div className="mt-3 grid gap-2 sm:grid-cols-4">
+        <Metric label="ROC-AUC" value={MODEL_SUMMARY.rocAuc.toFixed(2)} hint="0.5 = تخمين عشوائي" />
+        <Metric label="PR-AUC" value={MODEL_SUMMARY.prAuc.toFixed(2)} hint={`مقابل ${MODEL_SUMMARY.baseRate.toFixed(2)} بدون نموذج`} />
+        <Metric
+          label="أعلى 20% خطورة"
+          value={pct(MODEL_SUMMARY.top20Recall)}
+          hint={`من حالات الغياب · دقة ${pct(MODEL_SUMMARY.top20Precision)}`}
+        />
+        <Metric label="خطأ المعايرة" value={`${(MODEL_SUMMARY.ece * 100).toFixed(1)} نقطة`} hint="النسبة المعروضة قريبة من الواقع" />
+      </div>
+      <p className="mt-3 text-[10px] leading-relaxed text-ink-muted">
+        العتبات الافتراضية: مرتفع = أخطر 10% من المواعيد (≥ {DEFAULT_THRESHOLDS.high}%)، متوسط = الـ 20% التالية (≥{" "}
+        {DEFAULT_THRESHOLDS.medium}%). البيانات من عيادات عامة في البرازيل، لذلك يجب قياس الأداء على بيانات العيادة قبل الاعتماد
+        عليه.{" "}
+        <a href={MODEL_CARD_URL} target="_blank" rel="noopener noreferrer" className="font-medium text-brand-700 underline">
+          بطاقة النموذج الكاملة
+        </a>
+      </p>
+    </div>
+  );
+}
+
+function Metric({ label, value, hint }: { label: string; value: string; hint: string }) {
+  return (
+    <div className="rounded-xl bg-slate-50/80 px-3 py-2">
+      <p className="text-[10px] text-ink-muted">{label}</p>
+      <p className="text-base font-bold tabular text-ink">{value}</p>
+      <p className="text-[9px] text-ink-muted">{hint}</p>
     </div>
   );
 }

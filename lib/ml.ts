@@ -1,7 +1,22 @@
 import type { Channel, RiskBand, RiskFactor, VisitType } from "./types";
+import model from "./ml-model.json";
+import { coreFeatures, type CoreFeature } from "./ml-features";
 
-export const MODEL_VERSION = "no-show-v1.3.0";
-
+/**
+ * No-show risk model, v2.
+ *
+ * 1. A logistic regression learned from 110k real appointments (the public
+ *    "Medical Appointment No Shows" dataset), on signals the clinic also has:
+ *    how far ahead the visit was booked and the patient's attendance history.
+ *    Weights and test metrics live in ./ml-model.json, produced by
+ *    `npm run ml:train`; see docs/model-card.md.
+ * 2. Three clinic adjustments the public data cannot teach (confirmation,
+ *    reschedules, evening slots). They are set by hand, kept small, and listed
+ *    in the model card as assumptions to replace with the clinic's own data.
+ *
+ * Each factor's contribution is reported in percentage points of risk.
+ */
+export const MODEL_VERSION = model.version;
 export interface ScoreInput {
   leadDays: number;
   dayOfWeek: number; // 0 = Sunday
@@ -16,6 +31,9 @@ export interface ScoreInput {
   confirmed: boolean;
   remindersSent: number;
 }
+// dayOfWeek, visitType, channel, daysSinceLastVisit, doctorNoShowRate and
+// remindersSent are accepted for compatibility with v1 but not used: the
+// training data showed no reliable, transferable effect for them.
 
 export interface ScoreResult {
   score: number; // 0..100
@@ -24,7 +42,8 @@ export interface ScoreResult {
   modelVersion: string;
 }
 
-export const DEFAULT_THRESHOLDS = { medium: 40, high: 65 };
+/** High = the riskiest ~10% of appointments in the training data, medium = the next ~20%. */
+export const DEFAULT_THRESHOLDS: { medium: number; high: number } = model.thresholds;
 
 export function bandFor(score: number, thresholds = DEFAULT_THRESHOLDS): RiskBand {
   if (score >= thresholds.high) return "high";
@@ -41,136 +60,83 @@ const CHANNEL_LABEL: Record<Channel, string> = {
   walkin: "بدون موعد",
 };
 
-/**
- * Deterministic no-show risk model.
- * Logistic regression over interpretable features; calibrated to produce
- * a spread of scores on realistic clinic data. Contributions are expressed
- * as risk points (approximate percentage-point shifts) for the UI.
- */
+/** Hand-set log-odds shifts for signals absent from the training data (see the model card). */
+export const CLINIC_ADJUSTMENTS = {
+  confirmed: -1.2,
+  perReschedule: 0.25,
+  maxReschedules: 3,
+  eveningFromHour: 17,
+  evening: 0.25,
+} as const;
+
+const WEIGHTS = new Map(model.features.map((f) => [f.name as CoreFeature, f]));
+const sigmoid = (z: number) => 1 / (1 + Math.exp(-z));
+
+function learnedPart(features: Record<CoreFeature, number>, names: CoreFeature[]): number {
+  return names.reduce((sum, name) => {
+    const w = WEIGHTS.get(name);
+    return w ? sum + w.weight * (features[name] - w.mean) : sum;
+  }, 0);
+}
+
+const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+
 export function scoreNoShow(input: ScoreInput, thresholds = DEFAULT_THRESHOLDS): ScoreResult {
-  const contributions: { key: string; label: string; impact: number }[] = [];
+  const f = coreFeatures(input);
 
-  let z = -1.75;
+  // Log-odds relative to an average appointment, grouped into explainable factors.
+  const leadZ = learnedPart(f, ["lead_log", "same_day"]);
+  const historyZ = learnedPart(f, ["prior_no_show_rate", "prior_visits_log", "no_history"]);
+  const baseZ =
+    model.intercept + model.features.reduce((sum, w) => sum + w.weight * w.mean, 0);
 
-  // Lead time: bookings made far in advance are more likely to be forgotten.
-  const leadImpact = Math.min(input.leadDays, 28) * 2.1;
-  if (input.leadDays >= 14) {
-    contributions.push({
-      key: "lead",
-      label: `حجز قبل الموعد بـ ${input.leadDays} يوم`,
-      impact: Math.round(leadImpact),
+  const parts: { label: string; z: number }[] = [];
+
+  const lead = Math.max(0, Math.round(input.leadDays));
+  parts.push({
+    label:
+      lead === 0
+        ? "حجز في نفس يوم الكشف"
+        : leadZ > 0
+          ? `حجز قبل الموعد بـ ${lead} ${plural(lead, "يوم", "يومًا")}`
+          : `حجز قريب من الموعد (${lead} ${plural(lead, "يوم", "أيام")})`,
+    z: leadZ,
+  });
+
+  const visits = Math.max(0, input.totalVisits);
+  parts.push({
+    label:
+      input.priorNoShowRate > 0
+        ? `غياب سابق بنسبة ${Math.round(input.priorNoShowRate * 100)}%`
+        : visits === 0
+          ? "لا يوجد سجل حضور سابق"
+          : `حضر كل مواعيده السابقة (${visits})`,
+    z: historyZ,
+  });
+
+  if (input.confirmed) parts.push({ label: "أكّد الموعد", z: CLINIC_ADJUSTMENTS.confirmed });
+  const reschedules = Math.min(Math.max(0, input.reschedules), CLINIC_ADJUSTMENTS.maxReschedules);
+  if (reschedules > 0) {
+    parts.push({
+      label: `أعاد الجدولة ${input.reschedules === 1 ? "مرة" : input.reschedules === 2 ? "مرتين" : `${input.reschedules} مرات`}`,
+      z: reschedules * CLINIC_ADJUSTMENTS.perReschedule,
     });
   }
-  z += leadImpact / 20;
-
-  // Time of day: late afternoon and evening are riskier.
-  if (input.hour >= 17) {
-    contributions.push({
-      key: "late",
-      label: `موعد مساء (${input.hour}:00)`,
-      impact: 16,
-    });
-    z += 0.42;
-  } else if (input.hour >= 15) {
-    z += 0.18;
-  } else if (input.hour < 10) {
-    z -= 0.12;
+  if (input.hour >= CLINIC_ADJUSTMENTS.eveningFromHour) {
+    parts.push({ label: `موعد مسائي (${input.hour}:00)`, z: CLINIC_ADJUSTMENTS.evening });
   }
 
-  // Day of week: end-of-week fatigue.
-  if (input.dayOfWeek === 4) {
-    contributions.push({ key: "thu", label: "مواعيد الخميس", impact: 7 });
-    z += 0.2;
-  } else if (input.dayOfWeek === 6) {
-    z -= 0.1;
-  }
+  const z = baseZ + parts.reduce((sum, p) => sum + p.z, 0);
+  const p = sigmoid(z);
+  const score = Math.round(Math.min(0.99, Math.max(0.01, p)) * 100);
 
-  // Visit type.
-  if (input.visitType === "first") {
-    contributions.push({ key: "first", label: "زيارة أولى للمريض", impact: 9 });
-    z += 0.34;
-  }
-
-  // Booking channel.
-  const channelZ: Record<Channel, number> = {
-    sms: 0.55,
-    call: 0.35,
-    online: 0.12,
-    whatsapp: -0.3,
-    walkin: -1.2,
-  };
-  z += channelZ[input.channel];
-  if (input.channel === "sms") {
-    contributions.push({ key: "channel", label: "قناة الحجز: رسالة نصية", impact: 13 });
-  } else if (input.channel === "whatsapp") {
-    contributions.push({ key: "channel", label: "قناة الحجز: واتساب", impact: -8 });
-  }
-
-  // Reschedules.
-  if (input.reschedules > 0) {
-    contributions.push({
-      key: "resched",
-      label: `أعاد الجدولة ${input.reschedules} ${input.reschedules === 1 ? "مرة" : "مرات"}`,
-      impact: 10 + input.reschedules * 6,
-    });
-    z += 0.3 * input.reschedules;
-  }
-
-  // Patient history.
-  if (input.priorNoShowRate > 0) {
-    const impact = Math.round(input.priorNoShowRate * 34);
-    contributions.push({
-      key: "history",
-      label: `غياب سابق بنسبة ${Math.round(input.priorNoShowRate * 100)}%`,
-      impact,
-    });
-    z += input.priorNoShowRate * 1.7;
-  }
-  if (input.totalVisits === 0) {
-    z += 0.25;
-  } else if (input.totalVisits >= 5) {
-    contributions.push({ key: "loyal", label: "مريض منتظم (5+ زيارات)", impact: -8 });
-    z -= 0.2;
-  }
-  if (input.daysSinceLastVisit !== null && input.daysSinceLastVisit > 180) {
-    contributions.push({
-      key: "stale",
-      label: "آخر زيارة قبل أكثر من 6 أشهر",
-      impact: 7,
-    });
-    z += 0.24;
-  }
-
-  // Doctor's own no-show pattern.
-  z += input.doctorNoShowRate * 1.1;
-  if (input.doctorNoShowRate > 0.25) {
-    contributions.push({ key: "doctor", label: "طبيب ذو نسبة غياب مرتفعة", impact: 6 });
-  }
-
-  // Confirmation after reminder is the strongest protective signal.
-  if (input.confirmed) {
-    contributions.push({ key: "confirmed", label: "أكّد الموعد بعد التذكير", impact: -26 });
-    z -= 1.35;
-  } else if (input.remindersSent > 0) {
-    z -= 0.18;
-  }
-
-  if (input.remindersSent > 0 && !input.confirmed) {
-    contributions.push({ key: "unconfirmed", label: "لم يؤكد رغم إرسال تذكير", impact: 8 });
-    z += 0.12;
-  }
-
-  const p = 1 / (1 + Math.exp(-z));
-  const score = Math.round(Math.min(0.97, Math.max(0.02, p)) * 100);
-
-  const factors: RiskFactor[] = contributions
+  // A factor's impact: how many points the risk would drop if it were average.
+  const factors: RiskFactor[] = parts
+    .map((part) => ({ label: part.label, impact: Math.round((p - sigmoid(z - part.z)) * 100) }))
+    .filter((c) => c.impact !== 0)
     .sort((a, b) => Math.abs(b.impact) - Math.abs(a.impact))
     .slice(0, 4)
-    .map((c) => ({
-      label: c.label,
-      impact: c.impact,
-      direction: c.impact >= 0 ? "up" : "down",
-    }));
+    .map((c) => ({ label: c.label, impact: c.impact, direction: c.impact > 0 ? "up" : "down" }));
 
   return {
     score,
@@ -179,6 +145,17 @@ export function scoreNoShow(input: ScoreInput, thresholds = DEFAULT_THRESHOLDS):
     modelVersion: MODEL_VERSION,
   };
 }
+
+/** Headline test metrics, for showing in the app. */
+export const MODEL_SUMMARY = {
+  appointments: model.dataset.appointments,
+  rocAuc: model.metrics.rocAuc,
+  prAuc: model.metrics.prAuc,
+  baseRate: model.dataset.testNoShowRate,
+  top20Precision: model.metrics.top20.precision,
+  top20Recall: model.metrics.top20.recall,
+  ece: model.metrics.ece,
+};
 
 export function riskLabel(band: RiskBand): string {
   switch (band) {
