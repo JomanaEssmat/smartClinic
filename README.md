@@ -8,6 +8,14 @@ Every missed appointment is a doctor's idle time, lost revenue, and a slot anoth
 
 **Live demo:** https://smart-clinic-flame.vercel.app — use the one-click role buttons on the login page (password for every demo account: `demo1234`).
 
+## Highlights
+
+- **Double booking is impossible, not just unlikely.** PostgreSQL exclusion constraints reject overlapping appointments even under concurrency or if the API is bypassed; a test fires six simultaneous bookings at one slot and exactly one succeeds.
+- **A no-show model trained on 110k real appointments**, implemented from scratch in TypeScript, validated on later appointments it never saw, calibrated (stated risk within 2.6 points of reality), documented in a [model card](docs/model-card.md), with age and gender deliberately left out.
+- **Patients confirm or cancel from a WhatsApp link**, without an account or a paid messaging API; the link token is stored only as a hash and expires at the appointment.
+- **Security from the start:** scrypt passwords, revocable database sessions, login rate limiting, CSRF protection, role checks in every API route and a full audit log.
+- **Tested at three levels** (unit, integration on real PostgreSQL, end-to-end in a browser) and run in CI on every push.
+
 ![Login](docs/screenshots/login.png)
 
 ---
@@ -28,6 +36,12 @@ Every missed appointment is a doctor's idle time, lost revenue, and a slot anoth
 | **Settings** | User accounts (create, change role, reset password, deactivate), WhatsApp/SMS message templates, risk thresholds, and a full audit log. Every user can change their own password. |
 
 ![Today board](docs/screenshots/today-board.png)
+
+<p align="center">
+  <img src="docs/screenshots/reminder.png" width="68%" alt="Reminder ready to send on WhatsApp, with the patient's private link">
+  <img src="docs/screenshots/patient-link.png" width="24%" alt="The patient's confirm or cancel page on a phone">
+</p>
+<p align="center"><sub>Reception sends a reminder in one tap; the patient confirms or cancels from their phone.</sub></p>
 
 ## Roles
 
@@ -60,11 +74,13 @@ Actions are always supportive, never punitive: the system never refuses a bookin
 
 ![Risk center](docs/screenshots/risk-center.png)
 
+![Model metrics and risk bands in Settings](docs/screenshots/model-settings.png)
+
 ## Privacy
 
 Health data is sensitive, so the app was designed in line with the principles of Egypt's Personal Data Protection Law (No. 151 of 2020). It is **not** certified, and real-world use would need a legal review.
 
-- **Data minimization:** the risk model uses no diagnoses or medical details.
+- **Data minimization:** the risk model uses no diagnoses, medical details, age, gender or social status, only booking timing and attendance history.
 - **Explicit, opt-in consent** is recorded separately for contact (WhatsApp/SMS) and for analysis; nothing is assumed at registration, and reminders are blocked without contact consent.
 - **Masked phone numbers** in the interface.
 - **Audit log** of logins, patient-file views, bookings, status changes and settings changes.
@@ -108,7 +124,7 @@ The database enforces the rules that matter, so a bug or a race in application c
 
 ## Running locally
 
-Requires **Node.js 20.9 or later**. No database installation is needed.
+Requires **Node.js 22 or later**. No database installation is needed.
 
 ```bash
 git clone https://github.com/JomanaEssmat/smartClinic.git
@@ -128,7 +144,8 @@ Open http://localhost:3000. On the first request, a local PostgreSQL database (P
 | `npm run typecheck` | Type-check the project. |
 | `npm test` | Unit and integration tests (see [Testing](#testing)). |
 | `npm run test:e2e` | End-to-end tests in a real browser; run `npm run build` first. |
-| `npm run ml:train` | Retrain the risk model from `.data/KaggleV2-May-2016.csv` and regenerate the model card. |
+| `npm run ml:train` | Retrain the risk model from `.data/KaggleV2-May-2016.csv` (download it from Kaggle) and regenerate the model card. |
+| `node scripts/screenshots.mjs` | Regenerate the README screenshots (instructions at the top of the file). |
 
 ### Environment variables
 
