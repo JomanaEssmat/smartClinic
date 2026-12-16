@@ -8,5 +8,7 @@ export default async function LoginPage() {
   const user = await getCurrentUser();
   if (user) redirect("/today");
 
-  return <LoginScreen />;
+  // One-click demo accounts: only on the public demo and in local development.
+  const demo = process.env.DEMO_MODE === "true" || process.env.NODE_ENV !== "production";
+  return <LoginScreen demo={demo} />;
 }

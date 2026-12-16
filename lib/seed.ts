@@ -227,7 +227,7 @@ async function insertInChunks<T>(rows: T[], size: number, insert: (chunk: T[]) =
 export async function seedDatabase(db: Database, today = todayStr()): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.execute(
-      sql`TRUNCATE reminders, waitlist, appointments, audit_logs, patients, users, doctors, branches, settings`
+      sql`TRUNCATE sessions, login_attempts, reminders, waitlist, appointments, audit_logs, patients, users, doctors, branches, settings`
     );
     await seedStatic(tx);
     await generateAppointments(tx, today);
@@ -284,7 +284,7 @@ async function seedStatic(db: Conn): Promise<void> {
     }))
   );
 
-  const hash = hashPassword("demo1234");
+  const hash = await hashPassword("demo1234");
   await db.insert(users).values(
     USERS.map((u) => ({
       id: u.id,

@@ -15,6 +15,13 @@
       "when": 1797444938600,
       "tag": "0001_booking_constraints",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797450671557,
+      "tag": "0002_auth_sessions",
+      "breakpoints": true
     }
   ]
 }

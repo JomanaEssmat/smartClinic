@@ -94,6 +94,8 @@ export const users = pgTable(
       .notNull()
       .references(() => branches.id),
     avatarColor: text("avatar_color").notNull().default("#0F766E"),
+    /** Deactivated users cannot log in; their history stays intact. */
+    active: boolean("active").notNull().default(true),
     createdAt: createdAt(),
   },
   (t) => [
@@ -232,3 +234,39 @@ export const settings = pgTable("settings", {
   key: text("key").primaryKey(),
   value: jsonb("value").notNull(),
 });
+
+/**
+ * Server-side sessions. The cookie holds a random token; only its SHA-256 hash
+ * is stored here, so a leaked database cannot be used to log in. Deleting a row
+ * logs that device out immediately.
+ */
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: text("id").primaryKey(), // sha256(token), hex
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    createdAt: createdAt(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "string" }).notNull(),
+    userAgent: text("user_agent").notNull().default(""),
+    ip: text("ip").notNull().default(""),
+  },
+  (t) => [index("sessions_user_idx").on(t.userId), index("sessions_expires_idx").on(t.expiresAt)]
+);
+
+/** Every login attempt, used for rate limiting and lockout. */
+export const loginAttempts = pgTable(
+  "login_attempts",
+  {
+    id: uuidPk(),
+    email: text("email").notNull(),
+    ip: text("ip").notNull().default(""),
+    success: boolean("success").notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index("login_attempts_email_ip_idx").on(t.email, t.ip, t.createdAt),
+    index("login_attempts_ip_idx").on(t.ip, t.createdAt),
+  ]
+);

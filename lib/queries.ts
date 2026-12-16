@@ -127,14 +127,21 @@ export async function getUserById(id: string): Promise<User | null> {
   return row ?? null;
 }
 
-export async function getUserForLogin(email: string): Promise<(User & { passwordHash: string }) | null> {
+export async function getUserForLogin(
+  email: string
+): Promise<(User & { passwordHash: string; active: boolean }) | null> {
   const db = await getDb();
   const [row] = await db
-    .select({ ...userFields, passwordHash: users.passwordHash })
+    .select({ ...userFields, passwordHash: users.passwordHash, active: users.active })
     .from(users)
     .where(eq(users.email, email.trim().toLowerCase()))
     .limit(1);
   return row ?? null;
+}
+
+export async function setUserPasswordHash(userId: string, passwordHash: string): Promise<void> {
+  const db = await getDb();
+  await db.update(users).set({ passwordHash }).where(eq(users.id, userId));
 }
 
 export async function listUsers(): Promise<User[]> {

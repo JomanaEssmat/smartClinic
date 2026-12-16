@@ -70,7 +70,17 @@ Health data is sensitive, so the app was designed in line with the principles of
 - **Zod** for validating every API input
 - **Tailwind CSS 4**, with the Cairo font and a full RTL layout
 - **Recharts** for charts, **lucide-react** for icons
-- Cookie sessions signed with HMAC-SHA256
+- Server-side sessions stored in PostgreSQL, scrypt password hashing
+
+## Security
+
+- **Passwords** are hashed with scrypt and a per-user random salt. Hashes from the first version are upgraded automatically at the next successful login.
+- **Sessions** live in the database: the cookie holds a random 256-bit token and only its SHA-256 hash is stored. Sessions expire after 8 hours, logging out deletes the session, and deactivating a user ends all their sessions.
+- **Login rate limiting:** 5 failed attempts for an account from one IP, or 30 from one IP, lock further attempts for 15 minutes. Unknown emails take as long to reject as wrong passwords, so the response time does not reveal which accounts exist.
+- **CSRF:** `proxy.ts` rejects state-changing API requests whose `Origin` is another site; cookies are `HttpOnly`, `SameSite=Lax` and `Secure` in production.
+- **Least privilege** checked in every route handler, not only in the UI; only admins manage users and roles.
+- **Security headers:** `X-Frame-Options: DENY`, `nosniff`, HSTS, a strict referrer policy.
+- **Input validation** with Zod on every API route, and CSV export cells are escaped against formula injection.
 
 ## Data integrity
 
@@ -111,19 +121,18 @@ Copy [`.env.example`](.env.example) to `.env.local` (never committed).
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | local PGlite in `.data/pglite` | `postgresql://...` for a real database (required in production). |
-| `SESSION_SECRET` | built-in demo value | Secret used to sign session cookies. **Set your own value in any deployment.** |
 | `DEMO_MODE` | off | `true` only for the public demo: regenerates the synthetic appointments once per clinic day. Never set it for a real clinic. |
 
 ## Deploying (Vercel + Neon)
 
 1. Create a PostgreSQL database on [Neon](https://neon.tech) and copy its **pooled** connection string.
-2. From your machine, create the tables and (for a demo) load demo data:
-   ```bash
-   DATABASE_URL="postgresql://..." npm run db:migrate
-   DATABASE_URL="postgresql://..." npm run db:seed -- --yes
+2. In the Vercel project settings, set `DATABASE_URL` and, for the public demo, `DEMO_MODE=true`.
+3. Push to `main`. Vercel runs `npm run db:migrate && npm run build` ([`vercel.json`](vercel.json)), so new migrations are applied on every deploy.
+4. For a demo, load the demo data once from your machine (PowerShell):
+   ```powershell
+   $env:DATABASE_URL="postgresql://..."
+   npm run db:seed -- --yes
    ```
-3. In the Vercel project settings, set `DATABASE_URL`, `SESSION_SECRET` and, for the public demo, `DEMO_MODE=true`.
-4. Run `npm run db:migrate` against the production database whenever a new migration is added.
 
 ## Project structure
 
@@ -155,7 +164,6 @@ Every patient, doctor and appointment is synthetic. In a local database the demo
 ## Roadmap
 
 - Train the risk model on the public *Medical Appointment No Shows* dataset plus synthetic data, and report PR-AUC, recall at top-k and calibration
-- Stronger authentication: salted password hashing (argon2/scrypt), expiring and revocable sessions, lockout after failed attempts
 - Management screens for doctors, schedules and users
 - Real WhatsApp/SMS reminders with one-click confirm/reschedule links
 - Automatic offer of cancelled slots to the waitlist
