@@ -1,10 +1,11 @@
 import { redirect } from "next/navigation";
 import { Stethoscope, Clock, MapPin, CalendarDays, Gauge } from "lucide-react";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, can } from "@/lib/auth";
 import { listAppointments, listBranches, listDoctors } from "@/lib/queries";
 import { addDays, displayDateAr, displayTimeAr, slotsForDay, todayStr, weekdayOf } from "@/lib/time";
 import { Avatar } from "@/components/ui/avatar";
 import { Progress } from "@/components/ui/misc";
+import { DoctorDialogButton } from "@/components/app/doctor-dialog";
 import { cn } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
@@ -19,6 +20,7 @@ export default async function DoctorsPage() {
   const [allDoctors, branches] = await Promise.all([listDoctors(), listBranches()]);
   const doctors = allDoctors.filter((d) => user.role !== "doctor" || d.id === user.doctorId);
   const today = todayStr();
+  const canManage = can(user.role, "settings");
 
   const weekStart = addDays(today, -((weekdayOf(today) + 1) % 7));
   const [weekAppointments, todayAll] = await Promise.all([
@@ -31,13 +33,16 @@ export default async function DoctorsPage() {
 
   return (
     <div className="space-y-5">
-      <header>
-        <h1 className="text-2xl font-bold text-ink">
-          {user.role === "doctor" ? "جدولي" : "الأطباء والجداول"}
-        </h1>
-        <p className="mt-1 text-sm text-ink-muted">
-          ملف كل طبيب، جدول عمله الأسبوعي، ونسبة استغلال المواعيد خلال آخر 7 أيام.
-        </p>
+      <header className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-ink">
+            {user.role === "doctor" ? "جدولي" : "الأطباء والجداول"}
+          </h1>
+          <p className="mt-1 text-sm text-ink-muted">
+            ملف كل طبيب، جدول عمله الأسبوعي، ونسبة استغلال المواعيد خلال آخر 7 أيام.
+          </p>
+        </div>
+        {canManage && <DoctorDialogButton branches={branches} />}
       </header>
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -79,6 +84,7 @@ export default async function DoctorsPage() {
                     </span>
                   </div>
                 </div>
+                {canManage && <DoctorDialogButton doctor={doctor} branches={branches} />}
               </div>
 
               <div className="mt-4 grid grid-cols-3 gap-2 border-t border-line/70 pt-3">

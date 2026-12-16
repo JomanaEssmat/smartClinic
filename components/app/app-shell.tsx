@@ -20,6 +20,7 @@ import {
 import { cn } from "@/lib/utils";
 import { Avatar } from "@/components/ui/avatar";
 import { RiskBadge } from "@/components/ui/risk-badge";
+import { ChangePasswordButton } from "@/components/app/change-password";
 import { ROLE_LABEL } from "@/lib/format";
 import type { Role, User } from "@/lib/types";
 
@@ -161,6 +162,7 @@ export function AppShell({
               <p className="truncate text-xs font-semibold text-ink">{user.name}</p>
               <p className="truncate text-[10px] text-ink-muted">{ROLE_LABEL[user.role]}</p>
             </div>
+            <ChangePasswordButton />
             <button
               onClick={logout}
               className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-rose-50 hover:text-rose-600"

@@ -36,7 +36,9 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
       id,
       `تم تغيير الحالة من «${STATUS_LABEL[appt.status]}» إلى «${STATUS_LABEL[status]}» لموعد ${appt.patientName} مع ${appt.doctorName}`
     );
-    return NextResponse.json({ ok: true, appointment: result.appointment });
+    // Only staff who can book are offered the waitlist suggestion.
+    const waitlistMatch = can(user.role, "book") ? result.waitlistMatch : null;
+    return NextResponse.json({ ok: true, appointment: result.appointment, waitlistMatch });
   }
 
   if (!can(user.role, "book")) return jsonError("غير مصرح لك بإعادة الجدولة", 403);

@@ -2,12 +2,21 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import { ChevronDown, Check } from "lucide-react";
+import { ChevronDown, Check, ListChecks } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { Dialog } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { sendJson } from "@/lib/api-client";
 import { STATUS_CLASSES, STATUS_LABEL } from "@/lib/format";
 import { useToast } from "@/components/ui/toast";
 import { STATUS_TRANSITIONS } from "@/lib/rules";
 import type { AppointmentStatus } from "@/lib/types";
+
+interface WaitlistMatch {
+  id: string;
+  patientName: string;
+  preferredDate: string;
+}
 
 export function StatusMenu({
   appointmentId,
@@ -22,6 +31,8 @@ export function StatusMenu({
   const { toast } = useToast();
   const [open, setOpen] = React.useState(false);
   const [pending, setPending] = React.useState(false);
+  const [match, setMatch] = React.useState<WaitlistMatch | null>(null);
+  const [booking, setBooking] = React.useState(false);
   const ref = React.useRef<HTMLDivElement>(null);
 
   React.useEffect(() => {
@@ -55,6 +66,8 @@ export function StatusMenu({
         tone: "success",
         title: `تم تحديث الحالة إلى «${STATUS_LABEL[next]}»`,
       });
+      // A cancellation freed a slot that someone on the waitlist can take.
+      if (data.waitlistMatch) setMatch(data.waitlistMatch);
       router.refresh();
     } catch {
       toast({ tone: "error", title: "خطأ في الاتصال", description: "حاول مرة أخرى." });
@@ -63,8 +76,47 @@ export function StatusMenu({
     }
   }
 
+  async function bookMatch() {
+    if (!match) return;
+    setBooking(true);
+    const result = await sendJson(`/api/waitlist/${match.id}/book`, "POST", { appointmentId });
+    setBooking(false);
+    if (!result.ok) {
+      toast({ tone: "error", title: "تعذّر الحجز", description: result.error });
+      return;
+    }
+    toast({ tone: "success", title: "تم حجز الموعد من قائمة الانتظار", description: match.patientName });
+    setMatch(null);
+    router.refresh();
+  }
+
   return (
     <div className="relative" ref={ref}>
+      <Dialog
+        open={!!match}
+        onClose={() => setMatch(null)}
+        title="الموعد أصبح متاحًا"
+        subtitle="يوجد مريض في قائمة الانتظار لنفس الطبيب. احجز له هذا الموعد الآن؟"
+        size="sm"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setMatch(null)}>
+              ليس الآن
+            </Button>
+            <Button onClick={bookMatch} loading={booking}>
+              <ListChecks className="h-4 w-4" />
+              احجز له
+            </Button>
+          </>
+        }
+      >
+        {match && (
+          <div className="rounded-xl bg-slate-50 p-3 text-xs text-ink">
+            <p className="font-semibold">{match.patientName}</p>
+            <p className="mt-1 text-ink-muted">كان يفضّل يوم {match.preferredDate}</p>
+          </div>
+        )}
+      </Dialog>
       <button
         onClick={() => setOpen((v) => !v)}
         disabled={pending || options.length === 1}

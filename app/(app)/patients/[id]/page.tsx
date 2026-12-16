@@ -1,5 +1,5 @@
 import { notFound, redirect } from "next/navigation";
-import { getCurrentUser } from "@/lib/auth";
+import { getCurrentUser, can } from "@/lib/auth";
 import { doctorHasPatient, getPatient, listAppointments, listDoctors, logAction } from "@/lib/queries";
 import { nowStamp, todayStr } from "@/lib/time";
 import { PatientProfile } from "@/components/app/patient-profile";
@@ -48,6 +48,7 @@ export default async function PatientPage({ params }: { params: Promise<{ id: st
       visits={visits}
       upcoming={upcoming}
       doctors={doctors}
+      canEdit={can(user.role, "book")}
     />
   );
 }

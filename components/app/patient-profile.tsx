@@ -21,6 +21,7 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/card";
 import { useToast } from "@/components/ui/toast";
 import { BookingLauncher } from "@/components/app/booking-launcher";
+import { EditPatientButton } from "@/components/app/edit-patient-dialog";
 import { AttendanceChart } from "@/components/app/attendance-chart";
 import { displayDateAr, displayTimeAr } from "@/lib/time";
 import {
@@ -38,11 +39,14 @@ export function PatientProfile({
   visits,
   upcoming,
   doctors,
+  canEdit,
 }: {
   patient: Patient;
   visits: Appointment[];
   upcoming: Appointment[];
   doctors: Doctor[];
+  /** Reception and management can edit and book; doctors only read. */
+  canEdit: boolean;
 }) {
   const router = useRouter();
   const { toast } = useToast();
@@ -146,14 +150,17 @@ export function PatientProfile({
               </span>
             </div>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <BookingLauncher
-              doctors={doctors}
-              presetPatient={preset}
-              label="حجز موعد"
-              size="md"
-            />
-          </div>
+          {canEdit && (
+            <div className="flex flex-wrap items-center gap-2">
+              <EditPatientButton patient={patient} />
+              <BookingLauncher
+                doctors={doctors}
+                presetPatient={preset}
+                label="حجز موعد"
+                size="md"
+              />
+            </div>
+          )}
         </div>
 
         <div className="mt-5 grid grid-cols-2 gap-3 border-t border-line/80 pt-4 sm:grid-cols-4">
@@ -248,9 +255,11 @@ export function PatientProfile({
           {upcoming.length === 0 ? (
             <div className="px-4 py-10 text-center">
               <p className="text-xs text-ink-muted">لا توجد مواعيد قادمة لهذا المريض.</p>
-              <div className="mt-3">
-                <BookingLauncher doctors={doctors} presetPatient={preset} label="حجز موعد جديد" size="sm" />
-              </div>
+              {canEdit && (
+                <div className="mt-3">
+                  <BookingLauncher doctors={doctors} presetPatient={preset} label="حجز موعد جديد" size="sm" />
+                </div>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-line/70">
@@ -339,6 +348,7 @@ export function PatientProfile({
                 <Switch
                   checked={consentContact}
                   onChange={(v) => updateConsent("consent_contact", v)}
+                  disabled={!canEdit}
                   label="الموافقة على التواصل"
                 />
               </div>
@@ -352,6 +362,7 @@ export function PatientProfile({
                 <Switch
                   checked={consentAnalysis}
                   onChange={(v) => updateConsent("consent_analysis", v)}
+                  disabled={!canEdit}
                   label="الموافقة على التحليل"
                 />
               </div>

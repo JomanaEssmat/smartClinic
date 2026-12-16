@@ -2,8 +2,9 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import { Phone, BellRing, ListPlus, Loader2 } from "lucide-react";
+import { Phone, BellRing, ListPlus, Loader2, Copy, ExternalLink } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
+import { Dialog } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 
 export type RiskAction = "call" | "remind" | "waitlist" | "confirm";
@@ -38,6 +39,7 @@ export function RiskActionButton({
   const router = useRouter();
   const { toast } = useToast();
   const [pending, setPending] = React.useState(false);
+  const [message, setMessage] = React.useState<{ text: string; url: string } | null>(null);
 
   async function run() {
     setPending(true);
@@ -52,7 +54,12 @@ export function RiskActionButton({
         toast({ tone: "error", title: "تعذّر تنفيذ الإجراء", description: data.error });
         return;
       }
-      toast({ tone: "success", title: `تم: ${LABELS[action]}` });
+      if (action === "remind" && data.messageUrl) {
+        // Shown in a dialog so the link opens from a real click (no popup blocker).
+        setMessage({ text: data.message, url: data.messageUrl });
+      } else {
+        toast({ tone: "success", title: `تم: ${LABELS[action]}` });
+      }
       router.refresh();
     } catch {
       toast({ tone: "error", title: "خطأ في الاتصال" });
@@ -61,7 +68,10 @@ export function RiskActionButton({
     }
   }
 
+  const isSms = message?.url.startsWith("sms:");
+
   return (
+    <>
     <button
       onClick={run}
       disabled={pending}
@@ -76,6 +86,44 @@ export function RiskActionButton({
       {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : ICONS[action]}
       {withLabel && LABELS[action]}
     </button>
+    {message && (
+      <Dialog
+        open
+        onClose={() => setMessage(null)}
+        title="التذكير جاهز للإرسال"
+        subtitle={`سيفتح ${isSms ? "تطبيق الرسائل" : "واتساب"} والرسالة مكتوبة؛ اضغط إرسال من رقم العيادة. الرابط يتيح للمريض التأكيد أو الإلغاء بنفسه.`}
+        size="sm"
+        footer={
+          <>
+            <button
+              onClick={() => {
+                navigator.clipboard?.writeText(message.text);
+                toast({ tone: "success", title: "تم نسخ الرسالة" });
+              }}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-line bg-white px-3 text-xs font-medium text-ink hover:bg-slate-50"
+            >
+              <Copy className="h-3.5 w-3.5" />
+              نسخ
+            </button>
+            <a
+              href={message.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => setTimeout(() => setMessage(null), 300)}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              {isSms ? "فتح الرسائل" : "فتح واتساب"}
+            </a>
+          </>
+        }
+      >
+        <p className="whitespace-pre-wrap rounded-xl bg-slate-50 p-3 text-xs leading-relaxed text-ink" dir="rtl">
+          {message.text}
+        </p>
+      </Dialog>
+    )}
+    </>
   );
 }
 

@@ -17,10 +17,13 @@ Every missed appointment is a doctor's idle time, lost revenue, and a slot anoth
 | **Daily board** | Today's appointments per doctor, live counters (booked / arrived / no-show / remaining), a "needs follow-up now" panel, and the waitlist. |
 | **Booking** | Side-drawer flow: patient → doctor → available slots → visit type. Conflicting slots are disabled, and the patient's risk score is shown before confirming. |
 | **Calendar** | Day and week views per doctor, with rescheduling and status changes (booked → confirmed → arrived → in consultation → completed / no-show / cancelled). |
-| **Patients** | Fast search, attendance history, contact and analysis consent, and masked phone numbers (`012****042`). |
+| **Patients** | Fast search, attendance history, profile editing, contact and analysis consent, and masked phone numbers (`012****042`). |
 | **Risk center** | Upcoming appointments ranked by no-show risk, with the main reason and a one-click action: call, send reminder, add to waitlist, confirm. |
+| **Patient reminders** | "Send reminder" opens WhatsApp (or the SMS app) with the clinic's template already filled in, from the clinic's own number — no paid messaging API. The message carries a private link where the patient confirms or cancels in one tap, without an account; the action lands in the audit log as the patient. |
+| **Waitlist** | When a future appointment is cancelled, the best waiting patient for that doctor (closest preferred date, then first come) is offered the freed slot, and booked in one click. |
+| **Doctors** | Add and edit doctors, visit length, daily limit and weekly working hours per day; changes apply to new bookings only. |
 | **Analytics** | KPIs (no-show rate, slot utilization, average wait, confirmation rate), daily trend, day × hour no-show heatmap, per-doctor utilization, business insights, and CSV export. |
-| **Settings** | Users and roles, WhatsApp/SMS message templates, risk thresholds, and a full audit log. |
+| **Settings** | User accounts (create, change role, reset password, deactivate), WhatsApp/SMS message templates, risk thresholds, and a full audit log. Every user can change their own password. |
 
 ![Today board](docs/screenshots/today-board.png)
 
@@ -78,7 +81,9 @@ Health data is sensitive, so the app was designed in line with the principles of
 - **Sessions** live in the database: the cookie holds a random 256-bit token and only its SHA-256 hash is stored. Sessions expire after 8 hours, logging out deletes the session, and deactivating a user ends all their sessions.
 - **Login rate limiting:** 5 failed attempts for an account from one IP, or 30 from one IP, lock further attempts for 15 minutes. Unknown emails take as long to reject as wrong passwords, so the response time does not reveal which accounts exist.
 - **CSRF:** `proxy.ts` rejects state-changing API requests whose `Origin` is another site; cookies are `HttpOnly`, `SameSite=Lax` and `Secure` in production.
-- **Least privilege** checked in every route handler, not only in the UI; only admins manage users and roles.
+- **Account changes end sessions:** resetting a user's password or deactivating them signs them out everywhere; changing your own password signs out every other device.
+- **Patient links** carry a random 192-bit token; only its SHA-256 hash is stored, the link stops working when the appointment starts, it can only confirm or cancel that one appointment, and the page is `noindex` with no referrer.
+- **Least privilege** checked in every route handler, not only in the UI; only admins manage users and roles. On the public demo, the four shared demo accounts cannot have their password, role or status changed.
 - **Security headers:** `X-Frame-Options: DENY`, `nosniff`, HSTS, a strict referrer policy.
 - **Input validation** with Zod on every API route, and CSV export cells are escaped against formula injection.
 
@@ -122,6 +127,7 @@ Copy [`.env.example`](.env.example) to `.env.local` (never committed).
 |---|---|---|
 | `DATABASE_URL` | local PGlite in `.data/pglite` | `postgresql://...` for a real database (required in production). |
 | `DEMO_MODE` | off | `true` only for the public demo: regenerates the synthetic appointments once per clinic day. Never set it for a real clinic. |
+| `APP_URL` | the address in use | Public address put in patient confirm/cancel links, e.g. `https://clinic.example.com`. |
 
 ## Deploying (Vercel + Neon)
 
@@ -164,9 +170,7 @@ Every patient, doctor and appointment is synthetic. In a local database the demo
 ## Roadmap
 
 - Train the risk model on the public *Medical Appointment No Shows* dataset plus synthetic data, and report PR-AUC, recall at top-k and calibration
-- Management screens for doctors, schedules and users
-- Real WhatsApp/SMS reminders with one-click confirm/reschedule links
-- Automatic offer of cancelled slots to the waitlist
+- Automatic reminder sending through the WhatsApp Business API (today: one tap by reception)
 - Duplicate-patient detection
 - Automated tests (unit and end-to-end) and CI
 - English interface toggle

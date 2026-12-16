@@ -9,7 +9,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { cache } from "react";
 import { cookies, headers } from "next/headers";
-import { and, desc, eq, gt, gte, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, lt, ne, sql } from "drizzle-orm";
 import { getDb } from "./db";
 import { loginAttempts, sessions, users } from "./db/schema";
 import type { Role, User } from "./types";
@@ -79,6 +79,23 @@ export async function endSession(): Promise<void> {
 export async function revokeUserSessions(userId: string): Promise<void> {
   const db = await getDb();
   await db.delete(sessions).where(eq(sessions.userId, userId));
+}
+
+/** Logs a user out of every other device, keeping the current session (own password change). */
+export async function revokeOtherSessions(userId: string): Promise<void> {
+  const token = (await cookies()).get(COOKIE)?.value;
+  const db = await getDb();
+  await db
+    .delete(sessions)
+    .where(and(eq(sessions.userId, userId), token ? ne(sessions.id, hashToken(token)) : undefined));
+}
+
+/**
+ * On the public demo (DEMO_MODE=true) the four demo accounts are shared by every
+ * visitor, so nobody may change their password, role or status.
+ */
+export function isProtectedDemoUser(userId: string): boolean {
+  return process.env.DEMO_MODE === "true" && ["u1", "u2", "u3", "u4"].includes(userId);
 }
 
 /** The signed-in user, or null. Cached for the duration of one request. */

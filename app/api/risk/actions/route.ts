@@ -19,7 +19,8 @@ export async function POST(req: NextRequest) {
   if (!parsed.ok) return parsed.response;
   const { appointmentId, action } = parsed.data;
 
-  const result = await recordRiskAction(appointmentId, action);
+  const baseUrl = (process.env.APP_URL || req.nextUrl.origin).replace(/\/$/, "");
+  const result = await recordRiskAction(appointmentId, action, { baseUrl });
   if (!result.ok) return jsonError(result.error, result.status);
 
   await logAction(
@@ -29,7 +30,9 @@ export async function POST(req: NextRequest) {
     ACTION_LABEL[action],
     "appointment",
     appointmentId,
-    `تم تنفيذ «${ACTION_LABEL[action]}» من مركز المخاطر`
+    action === "remind"
+      ? `تجهيز تذكير ${result.channel === "sms" ? "SMS" : "واتساب"} مع رابط تأكيد للمريض`
+      : `تم تنفيذ «${ACTION_LABEL[action]}» من مركز المخاطر`
   );
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, messageUrl: result.messageUrl ?? null, message: result.message ?? null });
 }

@@ -19,8 +19,10 @@ import {
   type AnyColumn,
   type SQL,
 } from "drizzle-orm";
+import { createHash, randomBytes } from "node:crypto";
 import { getDb, type Conn } from "./db";
 import {
+  appointmentLinks,
   appointments,
   auditLogs,
   branches,
@@ -49,7 +51,8 @@ import type {
   VisitType,
   WaitlistEntry,
 } from "./types";
-import { addDays, addMinutes, diffDays, nowStamp, slotsForDay, todayStr, weekdayOf } from "./time";
+import { addDays, addMinutes, diffDays, displayDateAr, nowStamp, slotsForDay, todayStr, weekdayOf } from "./time";
+import { buildReminder, DEFAULT_TEMPLATES, smsUrl, whatsAppUrl } from "./messaging";
 import { scoreNoShow, MODEL_VERSION, DEFAULT_THRESHOLDS, bandFor, suggestedAction, type ScoreResult } from "./ml";
 import { maskPhone, riskOf, STATUS_LABEL } from "./format";
 import { ACTIVE_STATUSES, RESCHEDULABLE_STATUSES, checkBookingSlot, checkStatusChange } from "./rules";
@@ -144,9 +147,61 @@ export async function setUserPasswordHash(userId: string, passwordHash: string):
   await db.update(users).set({ passwordHash }).where(eq(users.id, userId));
 }
 
-export async function listUsers(): Promise<User[]> {
+export type ManagedUser = User & { active: boolean };
+
+export async function listUsers(): Promise<ManagedUser[]> {
   const db = await getDb();
-  return db.select(userFields).from(users).orderBy(asc(users.createdAt), asc(users.id));
+  return db
+    .select({ ...userFields, active: users.active })
+    .from(users)
+    .orderBy(asc(users.createdAt), asc(users.id));
+}
+
+export async function getManagedUser(id: string): Promise<ManagedUser | null> {
+  const db = await getDb();
+  const [row] = await db.select({ ...userFields, active: users.active }).from(users).where(eq(users.id, id)).limit(1);
+  return row ?? null;
+}
+
+export async function getUserPasswordHash(id: string): Promise<string | null> {
+  const db = await getDb();
+  const [row] = await db.select({ hash: users.passwordHash }).from(users).where(eq(users.id, id)).limit(1);
+  return row?.hash ?? null;
+}
+
+const AVATAR_COLORS = ["#0F766E", "#0369A1", "#7C3AED", "#B45309", "#BE123C", "#4D7C0F"];
+
+export interface CreateUserInput {
+  name: string;
+  email: string;
+  role: Role;
+  doctorId: string | null;
+  branchId: string;
+  passwordHash: string;
+}
+
+export async function createUser(input: CreateUserInput): Promise<Result<{ user: ManagedUser }>> {
+  const db = await getDb();
+  if (input.doctorId && !(await getDoctor(input.doctorId))) {
+    return { ok: false, error: "ملف الطبيب غير موجود", status: 400 };
+  }
+  try {
+    const [row] = await db
+      .insert(users)
+      .values({
+        ...input,
+        // Only doctor accounts are linked to a doctor profile.
+        doctorId: input.role === "doctor" ? input.doctorId : null,
+        avatarColor: AVATAR_COLORS[Math.floor(Math.random() * AVATAR_COLORS.length)],
+      })
+      .returning({ id: users.id });
+    return { ok: true, user: (await getManagedUser(row.id))! };
+  } catch (e) {
+    const err = pgError(e);
+    if (err?.code === "23505") return { ok: false, error: "هذا البريد الإلكتروني مستخدم بالفعل", status: 409 };
+    if (err?.code === "23503") return { ok: false, error: "الفرع غير موجود", status: 400 };
+    throw e;
+  }
 }
 
 export async function updateUserRole(userId: string, role: Role): Promise<Result<{ name: string }>> {
@@ -162,6 +217,13 @@ export async function updateUserRole(userId: string, role: Role): Promise<Result
   }
   await db.update(users).set({ role }).where(eq(users.id, userId));
   return { ok: true, name: target.name };
+}
+
+export async function setUserActive(userId: string, active: boolean): Promise<Result<{ name: string }>> {
+  const db = await getDb();
+  const [row] = await db.update(users).set({ active }).where(eq(users.id, userId)).returning({ name: users.name });
+  if (!row) return { ok: false, error: "المستخدم غير موجود", status: 404 };
+  return { ok: true, name: row.name };
 }
 
 // ---------------- Doctors & branches ----------------
@@ -180,13 +242,39 @@ const doctorFields = {
 
 export async function listDoctors(): Promise<Doctor[]> {
   const db = await getDb();
-  return db.select(doctorFields).from(doctors).orderBy(asc(doctors.id));
+  return db.select(doctorFields).from(doctors).orderBy(asc(doctors.createdAt), asc(doctors.id));
 }
 
 export async function getDoctor(id: string): Promise<Doctor | null> {
   const db = await getDb();
   const [row] = await db.select(doctorFields).from(doctors).where(eq(doctors.id, id)).limit(1);
   return row ?? null;
+}
+
+export type DoctorInput = Omit<Doctor, "id">;
+
+export async function createDoctor(input: DoctorInput): Promise<Result<{ doctor: Doctor }>> {
+  const db = await getDb();
+  try {
+    const [row] = await db.insert(doctors).values(input).returning({ id: doctors.id });
+    return { ok: true, doctor: (await getDoctor(row.id))! };
+  } catch (e) {
+    if (pgError(e)?.code === "23503") return { ok: false, error: "الفرع غير موجود", status: 400 };
+    throw e;
+  }
+}
+
+/** Changes apply to new bookings only; existing appointments keep their times. */
+export async function updateDoctor(id: string, input: DoctorInput): Promise<Result<{ doctor: Doctor }>> {
+  const db = await getDb();
+  try {
+    const rows = await db.update(doctors).set(input).where(eq(doctors.id, id)).returning({ id: doctors.id });
+    if (!rows.length) return { ok: false, error: "الطبيب غير موجود", status: 404 };
+    return { ok: true, doctor: (await getDoctor(id))! };
+  } catch (e) {
+    if (pgError(e)?.code === "23503") return { ok: false, error: "الفرع غير موجود", status: 400 };
+    throw e;
+  }
 }
 
 export async function listBranches(): Promise<Branch[]> {
@@ -456,6 +544,14 @@ export async function createPatient(input: CreatePatientInput): Promise<Patient>
   return (await getPatient(row.id))!;
 }
 
+export type UpdatePatientInput = Omit<CreatePatientInput, "consentContact" | "consentAnalysis">;
+
+export async function updatePatient(id: string, input: UpdatePatientInput): Promise<Patient | null> {
+  const db = await getDb();
+  const rows = await db.update(patients).set(input).where(eq(patients.id, id)).returning({ id: patients.id });
+  return rows.length ? getPatient(id) : null;
+}
+
 export async function updatePatientConsent(
   id: string,
   field: "consent_contact" | "consent_analysis",
@@ -700,14 +796,17 @@ async function applyStatusChange(
 export async function updateAppointmentStatus(
   id: string,
   status: AppointmentStatus
-): Promise<Result<{ appointment: Appointment }>> {
+): Promise<Result<{ appointment: Appointment; waitlistMatch: WaitlistMatch | null }>> {
   const appt = await getAppointment(id);
   if (!appt) return { ok: false, error: "الموعد غير موجود", status: 404 };
   const plan = await planStatusChange(appt, status);
   if (!plan.ok) return plan;
   const applied = await applyStatusChange(await getDb(), id, plan.set);
   if (!applied.ok) return applied;
-  return { ok: true, appointment: (await getAppointment(id))! };
+  const updated = (await getAppointment(id))!;
+  // A cancelled future slot is offered to someone on the waitlist.
+  const waitlistMatch = status === "cancelled" ? await findWaitlistMatch(updated) : null;
+  return { ok: true, appointment: updated, waitlistMatch };
 }
 
 // ---------------- Risk center actions ----------------
@@ -727,7 +826,11 @@ export async function listUpcomingRisk(limit = 60): Promise<Appointment[]> {
 
 export type RiskAction = "call" | "remind" | "waitlist" | "confirm";
 
-export async function recordRiskAction(appointmentId: string, action: RiskAction): Promise<Result<object>> {
+export async function recordRiskAction(
+  appointmentId: string,
+  action: RiskAction,
+  opts: { baseUrl: string }
+): Promise<Result<{ channel?: "sms" | "whatsapp"; message?: string; messageUrl?: string }>> {
   const appt = await getAppointment(appointmentId);
   if (!appt) return { ok: false, error: "الموعد غير موجود", status: 404 };
   const patient = await getPatient(appt.patientId);
@@ -757,16 +860,36 @@ export async function recordRiskAction(appointmentId: string, action: RiskAction
     if (!["booked", "confirmed"].includes(appt.status)) {
       return { ok: false, error: "لا يمكن إرسال تذكير لموعد بهذه الحالة", status: 400 };
     }
-    await db.transaction(async (tx) => {
-      await tx
-        .insert(reminders)
-        .values({ appointmentId, channel: appt.channel === "sms" ? "sms" : "whatsapp", status: "sent" });
+    if (appt.start <= nowStamp()) return { ok: false, error: "الموعد بدأ بالفعل", status: 400 };
+
+    const [branchRows, saved] = await Promise.all([
+      db.select({ name: branches.name }).from(branches).where(eq(branches.id, appt.branchId)).limit(1),
+      getSetting<Record<string, string>>("templates", {}),
+    ]);
+    const viaSms = patient.channelPref === "sms";
+    const channel = viaSms ? "sms" : "whatsapp";
+
+    const token = await db.transaction(async (tx) => {
+      const t = await createAppointmentLink(tx, appointmentId, appt.start);
+      await tx.insert(reminders).values({ appointmentId, channel, status: "sent" });
       await tx
         .update(appointments)
         .set({ remindersSent: sql`${appointments.remindersSent} + 1` })
         .where(eq(appointments.id, appointmentId));
+      return t;
     });
-    return { ok: true };
+
+    const key = viaSms ? "sms_reminder" : "whatsapp_reminder";
+    const message = buildReminder(saved[key]?.trim() || DEFAULT_TEMPLATES[key], {
+      patient: patient.name.split(" ")[0],
+      doctor: appt.doctorName ?? "",
+      date: displayDateAr(appt.start.slice(0, 10)),
+      time: appt.start.slice(11, 16),
+      branch: branchRows[0]?.name ?? "",
+      link: `${opts.baseUrl}/c/${token}`,
+    });
+    const messageUrl = viaSms ? smsUrl(patient.phone, message) : whatsAppUrl(patient.phone, message);
+    return { ok: true, channel, message, messageUrl };
   }
 
   // waitlist
@@ -823,12 +946,195 @@ export async function listWaitlist(): Promise<WaitlistEntry[]> {
     .orderBy(asc(waitlist.createdAt), asc(waitlist.id));
 }
 
+export interface WaitlistMatch {
+  id: string;
+  patientId: string;
+  patientName: string;
+  preferredDate: string;
+  preferredTime: string;
+}
+
+/**
+ * The best waiting patient for a freed slot: same doctor, closest preferred
+ * date, then first come first served. Patients already busy at that time are skipped.
+ */
+export async function findWaitlistMatch(appt: Appointment): Promise<WaitlistMatch | null> {
+  if (appt.start <= nowStamp()) return null;
+  const db = await getDb();
+  const date = appt.start.slice(0, 10);
+  const [row] = await db
+    .select({
+      id: waitlist.id,
+      patientId: waitlist.patientId,
+      patientName: patients.name,
+      preferredDate: waitlist.preferredDate,
+      preferredTime: waitlist.preferredTime,
+    })
+    .from(waitlist)
+    .innerJoin(patients, eq(patients.id, waitlist.patientId))
+    .where(
+      and(
+        eq(waitlist.doctorId, appt.doctorId),
+        eq(waitlist.status, "waiting"),
+        ne(waitlist.patientId, appt.patientId),
+        sql`NOT EXISTS (
+          SELECT 1 FROM ${appointments} busy
+          WHERE busy.patient_id = ${waitlist.patientId}
+            AND busy.status IN ('booked', 'confirmed', 'arrived', 'in_consultation')
+            AND busy.start_at < ${appt.end}::timestamp
+            AND busy.end_at > ${appt.start}::timestamp
+        )`
+      )
+    )
+    .orderBy(sql`abs(${waitlist.preferredDate} - ${date}::date)`, asc(waitlist.createdAt), asc(waitlist.id))
+    .limit(1);
+  return row ?? null;
+}
+
+/** Books a waiting patient into the slot a cancelled appointment freed. */
+export async function bookFromWaitlist(
+  waitlistId: string,
+  cancelledId: string
+): Promise<Result<{ appointment: Appointment; patientName: string }>> {
+  const db = await getDb();
+  const [entry] = await db
+    .select({ patientId: waitlist.patientId, doctorId: waitlist.doctorId, status: waitlist.status })
+    .from(waitlist)
+    .where(eq(waitlist.id, waitlistId))
+    .limit(1);
+  if (!entry) return { ok: false, error: "طلب الانتظار غير موجود", status: 404 };
+  if (entry.status !== "waiting") return { ok: false, error: "تم التعامل مع طلب الانتظار هذا بالفعل", status: 409 };
+
+  const freed = await getAppointment(cancelledId);
+  if (!freed || freed.status !== "cancelled") return { ok: false, error: "الموعد الأصلي غير ملغي", status: 400 };
+  if (freed.doctorId !== entry.doctorId) return { ok: false, error: "طلب الانتظار لطبيب آخر", status: 400 };
+
+  const patient = await getPatient(entry.patientId);
+  if (!patient) return { ok: false, error: "المريض غير موجود", status: 404 };
+
+  const created = await createAppointment({
+    patientId: entry.patientId,
+    doctorId: freed.doctorId,
+    date: freed.start.slice(0, 10),
+    time: freed.start.slice(11, 16),
+    visitType: freed.visitType,
+    channel: patient.channelPref,
+    notes: "حجز من قائمة الانتظار",
+  });
+  if (!created.ok) return created;
+
+  await db
+    .update(waitlist)
+    .set({ status: "booked" })
+    .where(and(eq(waitlist.id, waitlistId), eq(waitlist.status, "waiting")));
+  return { ok: true, appointment: created.appointment, patientName: patient.name };
+}
+
+// ---------------- Patient self-service links ----------------
+
+const hashLinkToken = (token: string) => createHash("sha256").update(token).digest("hex");
+
+/** Creates a confirm/cancel link for an appointment. It stops working when the appointment starts. */
+async function createAppointmentLink(conn: Conn, appointmentId: string, start: string): Promise<string> {
+  const token = randomBytes(24).toString("base64url");
+  await conn.insert(appointmentLinks).values({
+    id: hashLinkToken(token),
+    appointmentId,
+    expiresAt: sql`${cairoInstant(start)}`,
+  });
+  return token;
+}
+
+export interface PatientLinkView {
+  status: AppointmentStatus;
+  start: string;
+  patientFirstName: string;
+  doctorName: string;
+  doctorSpecialty: string;
+  branchName: string;
+  branchAddress: string;
+  branchPhone: string;
+  canConfirm: boolean;
+  canCancel: boolean;
+}
+
+async function resolveLink(token: string): Promise<{ linkId: string; appointment: Appointment } | null> {
+  if (!/^[A-Za-z0-9_-]{20,64}$/.test(token)) return null;
+  const db = await getDb();
+  const [link] = await db
+    .select({ id: appointmentLinks.id, appointmentId: appointmentLinks.appointmentId })
+    .from(appointmentLinks)
+    .where(and(eq(appointmentLinks.id, hashLinkToken(token)), gt(appointmentLinks.expiresAt, sql`now()`)))
+    .limit(1);
+  if (!link) return null;
+  const appointment = await getAppointment(link.appointmentId);
+  return appointment ? { linkId: link.id, appointment } : null;
+}
+
+/** What a patient sees when opening their link, or null if it is invalid or expired. */
+export async function getPatientLinkView(token: string): Promise<PatientLinkView | null> {
+  const resolved = await resolveLink(token);
+  if (!resolved) return null;
+  const a = resolved.appointment;
+  const db = await getDb();
+  const [branch] = await db.select().from(branches).where(eq(branches.id, a.branchId)).limit(1);
+  return {
+    status: a.status,
+    start: a.start,
+    patientFirstName: (a.patientName ?? "").split(" ")[0],
+    doctorName: a.doctorName ?? "",
+    doctorSpecialty: a.doctorSpecialty ?? "",
+    branchName: branch?.name ?? "",
+    branchAddress: branch?.address ?? "",
+    branchPhone: branch?.phone ?? "",
+    canConfirm: a.status === "booked",
+    canCancel: a.status === "booked" || a.status === "confirmed",
+  };
+}
+
+/** A patient confirms or cancels through their link. Logged in the audit trail as the patient. */
+export async function applyPatientLinkAction(
+  token: string,
+  action: "confirm" | "cancel"
+): Promise<Result<{ view: PatientLinkView }>> {
+  const resolved = await resolveLink(token);
+  if (!resolved) return { ok: false, error: "الرابط غير صالح أو انتهت صلاحيته", status: 404 };
+  const appt = resolved.appointment;
+
+  const target: AppointmentStatus = action === "confirm" ? "confirmed" : "cancelled";
+  const allowed = action === "confirm" ? appt.status === "booked" : ["booked", "confirmed"].includes(appt.status);
+  if (!allowed) {
+    return { ok: false, error: `لا يمكن تنفيذ هذا الإجراء، حالة الموعد الآن «${STATUS_LABEL[appt.status]}»`, status: 409 };
+  }
+  const plan = await planStatusChange(appt, target);
+  if (!plan.ok) return plan;
+
+  const db = await getDb();
+  const result = await db.transaction(async (tx) => {
+    const applied = await applyStatusChange(tx, appt.id, plan.set);
+    if (!applied.ok) return applied;
+    await tx.update(appointmentLinks).set({ usedAt: sql`now()` }).where(eq(appointmentLinks.id, resolved.linkId));
+    await tx.insert(auditLogs).values({
+      actorId: null,
+      actorName: appt.patientName ?? "مريض",
+      actorRole: "patient",
+      action: action === "confirm" ? "تأكيد من المريض" : "إلغاء من المريض",
+      entity: "appointment",
+      entityId: appt.id,
+      details: `${action === "confirm" ? "أكّد" : "ألغى"} المريض موعده مع ${appt.doctorName} يوم ${appt.start} عبر رابط التذكير`,
+    });
+    return { ok: true } as const;
+  });
+  if (!result.ok) return result;
+  return { ok: true, view: (await getPatientLinkView(token))! };
+}
+
 // ---------------- Audit ----------------
 
 export async function logAction(
   actorId: string | null,
   actorName: string,
-  actorRole: Role,
+  actorRole: AuditLog["actorRole"],
   action: string,
   entity: string,
   entityId: string,

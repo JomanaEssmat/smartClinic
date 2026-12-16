@@ -26,7 +26,9 @@ import {
   timestamp,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import type { RiskFactor, WeeklySchedule } from "../types";
+import type { AuditLog, RiskFactor, WeeklySchedule } from "../types";
+
+type AuditActorRole = AuditLog["actorRole"];
 
 // ---------------- Enums ----------------
 
@@ -77,6 +79,7 @@ export const doctors = pgTable(
     maxPerDay: integer("max_per_day").notNull().default(28),
     /** Working hours per weekday: { "0": { start: "10:00", end: "14:00" }, ... } (0 = Sunday). */
     schedule: jsonb("schedule").$type<WeeklySchedule>().notNull(),
+    createdAt: createdAt(),
   },
   (t) => [check("doctors_duration_check", sql`${t.durationMin} BETWEEN 5 AND 240`)]
 );
@@ -203,14 +206,21 @@ export const auditLogs = pgTable(
     id: uuidPk(),
     actorId: text("actor_id").references(() => users.id, { onDelete: "set null" }),
     actorName: text("actor_name").notNull(),
-    actorRole: roleEnum("actor_role").notNull(),
+    /** A staff role, or "patient" (self-service link) or "system". */
+    actorRole: text("actor_role").$type<AuditActorRole>().notNull(),
     action: text("action").notNull(),
     entity: text("entity").notNull(),
     entityId: text("entity_id").notNull().default(""),
     details: text("details").notNull().default(""),
     createdAt: createdAt(),
   },
-  (t) => [index("audit_logs_created_idx").on(t.createdAt)]
+  (t) => [
+    index("audit_logs_created_idx").on(t.createdAt),
+    check(
+      "audit_logs_actor_role_check",
+      sql`${t.actorRole} IN ('admin', 'manager', 'reception', 'doctor', 'patient', 'system')`
+    ),
+  ]
 );
 
 export const reminders = pgTable(
@@ -269,4 +279,23 @@ export const loginAttempts = pgTable(
     index("login_attempts_email_ip_idx").on(t.email, t.ip, t.createdAt),
     index("login_attempts_ip_idx").on(t.ip, t.createdAt),
   ]
+);
+
+/**
+ * Self-service links sent to patients ("confirm or cancel your appointment").
+ * The link carries a random token; only its SHA-256 hash is stored. A link works
+ * until the appointment starts.
+ */
+export const appointmentLinks = pgTable(
+  "appointment_links",
+  {
+    id: text("id").primaryKey(), // sha256(token), hex
+    appointmentId: text("appointment_id")
+      .notNull()
+      .references(() => appointments.id, { onDelete: "cascade" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "string" }).notNull(),
+    usedAt: timestamp("used_at", { withTimezone: true, mode: "string" }),
+    createdAt: createdAt(),
+  },
+  (t) => [index("appointment_links_appointment_idx").on(t.appointmentId)]
 );

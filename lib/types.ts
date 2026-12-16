@@ -115,7 +115,7 @@ export interface WaitlistEntry {
 export interface AuditLog {
   id: string;
   actorName: string;
-  actorRole: Role;
+  actorRole: Role | "patient" | "system";
   action: string;
   entity: string;
   entityId: string;

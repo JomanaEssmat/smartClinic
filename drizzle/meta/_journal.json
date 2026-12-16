@@ -22,6 +22,13 @@
       "when": 1797450671557,
       "tag": "0002_auth_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797450972076,
+      "tag": "0003_product_features",
+      "breakpoints": true
     }
   ]
 }

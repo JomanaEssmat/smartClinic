@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, can } from "@/lib/auth";
-import { getSetting, getThresholds, listUsers, logAction, setSetting, updateUserRole } from "@/lib/queries";
+import { getSetting, getThresholds, listUsers, logAction, setSetting } from "@/lib/queries";
 import { jsonError, parseBody } from "@/lib/http";
 import { settingsUpdateSchema } from "@/lib/validation";
 
@@ -37,12 +37,5 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json({ ok: true });
   }
 
-  // Only an admin manages users and roles (a manager could otherwise promote anyone to admin).
-  if (user.role !== "admin") return jsonError("تغيير الأدوار متاح لمدير النظام فقط", 403);
-  const { userId, role } = body.value;
-  if (userId === user.id) return jsonError("لا يمكنك تغيير دورك بنفسك", 400);
-  const result = await updateUserRole(userId, role);
-  if (!result.ok) return jsonError(result.error, result.status);
-  await logAction(user.id, user.name, user.role, "تغيير دور مستخدم", "user", userId, `${result.name} ← ${role}`);
-  return NextResponse.json({ ok: true });
+  return jsonError("نوع إعداد غير معروف", 400);
 }

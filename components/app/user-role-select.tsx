@@ -24,10 +24,10 @@ export function UserRoleSelect({
     setValue(next as Role);
     setSaving(true);
     try {
-      const res = await fetch("/api/settings", {
-        method: "PUT",
+      const res = await fetch(`/api/users/${userId}`, {
+        method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type: "user_role", value: { userId, role: next } }),
+        body: JSON.stringify({ action: "set_role", role: next }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {

@@ -95,7 +95,7 @@ export const rescheduleSchema = z.object({ date: dateStr, time: timeStr });
 
 const currentYear = new Date().getFullYear();
 
-export const patientCreateSchema = z.object({
+const patientFields = {
   name: z.string().trim().min(3, "الاسم قصير جدًا").max(100, "الاسم طويل جدًا"),
   phone: z
     .string()
@@ -118,10 +118,17 @@ export const patientCreateSchema = z.object({
     .nullish()
     .transform((v) => v ?? null),
   channelPref: channelSchema.default("whatsapp"),
+  notes: optionalText(1000),
+};
+
+export const patientCreateSchema = z.object({
+  ...patientFields,
   consentContact: z.boolean().default(false),
   consentAnalysis: z.boolean().default(false),
-  notes: optionalText(1000),
 });
+
+/** Profile edit: everything except consent, which has its own audited endpoint. */
+export const patientUpdateSchema = z.object(patientFields);
 
 export const patientSearchSchema = z.object({
   q: z.string().trim().max(100).default(""),
@@ -172,11 +179,76 @@ export const settingsUpdateSchema = z.discriminatedUnion("type", [
       .record(z.string().max(50), z.string().max(1000, "القالب أطول من 1000 حرف"))
       .refine((v) => Object.keys(v).length <= 20, "عدد القوالب كبير جدًا"),
   }),
-  z.object({
-    type: z.literal("user_role"),
-    value: z.object({ userId: id, role: roleSchema }),
-  }),
+  // Users and roles are managed through /api/users.
 ]);
+
+// ---------------- Users ----------------
+
+export const passwordSchema = z
+  .string()
+  .min(8, "كلمة المرور يجب أن تكون 8 أحرف على الأقل")
+  .max(200, "كلمة المرور طويلة جدًا");
+
+const emailSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .pipe(z.email("بريد إلكتروني غير صالح").max(200));
+
+export const userCreateSchema = z
+  .object({
+    name: z.string().trim().min(3, "الاسم قصير جدًا").max(100),
+    email: emailSchema,
+    role: roleSchema,
+    doctorId: id.nullish().transform((v) => v ?? null),
+    branchId: id,
+    password: passwordSchema,
+  })
+  .refine((v) => v.role !== "doctor" || !!v.doctorId, {
+    message: "اختر ملف الطبيب المرتبط بهذا الحساب",
+    path: ["doctorId"],
+  });
+
+export const userUpdateSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("set_role"), role: roleSchema }),
+  z.object({ action: z.literal("set_active"), active: z.boolean() }),
+  z.object({ action: z.literal("reset_password"), password: passwordSchema }),
+]);
+
+export const changePasswordSchema = z
+  .object({
+    currentPassword: z.string().min(1, "أدخل كلمة المرور الحالية").max(200),
+    newPassword: passwordSchema,
+  })
+  .refine((v) => v.currentPassword !== v.newPassword, {
+    message: "كلمة المرور الجديدة يجب أن تختلف عن الحالية",
+    path: ["newPassword"],
+  });
+
+// ---------------- Doctors ----------------
+
+const workingHours = z
+  .object({ start: timeStr, end: timeStr })
+  .refine((v) => v.start < v.end, "وقت البداية يجب أن يكون قبل وقت النهاية");
+
+export const doctorSchema = z.object({
+  name: z.string().trim().min(3, "اسم الطبيب قصير جدًا").max(100),
+  specialty: z.string().trim().min(2, "التخصص مطلوب").max(60),
+  room: z.string().trim().min(1, "الغرفة مطلوبة").max(30),
+  branchId: id,
+  durationMin: z.coerce.number().int().min(5, "مدة الكشف من 5 إلى 240 دقيقة").max(240, "مدة الكشف من 5 إلى 240 دقيقة"),
+  color: z.string().regex(/^#[0-9A-Fa-f]{6}$/, "لون غير صالح"),
+  maxPerDay: z.coerce.number().int().min(1).max(200),
+  schedule: z
+    .partialRecord(z.enum(["0", "1", "2", "3", "4", "5", "6"]), workingHours)
+    .refine((v) => Object.keys(v).length > 0, "حدد يوم عمل واحد على الأقل"),
+});
+
+// ---------------- Waitlist & patient links ----------------
+
+export const waitlistBookSchema = z.object({ appointmentId: id });
+
+export const patientLinkActionSchema = z.object({ action: z.enum(["confirm", "cancel"]) });
 
 export const dashboardQuerySchema = z.object({
   days: z.coerce.number().int().min(1).max(90).catch(7),

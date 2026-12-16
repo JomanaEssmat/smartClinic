@@ -227,7 +227,7 @@ async function insertInChunks<T>(rows: T[], size: number, insert: (chunk: T[]) =
 export async function seedDatabase(db: Database, today = todayStr()): Promise<void> {
   await db.transaction(async (tx) => {
     await tx.execute(
-      sql`TRUNCATE sessions, login_attempts, reminders, waitlist, appointments, audit_logs, patients, users, doctors, branches, settings`
+      sql`TRUNCATE appointment_links, sessions, login_attempts, reminders, waitlist, appointments, audit_logs, patients, users, doctors, branches, settings`
     );
     await seedStatic(tx);
     await generateAppointments(tx, today);
@@ -321,8 +321,8 @@ async function seedStatic(db: Conn): Promise<void> {
 
   await putSetting(db, "templates", {
     whatsapp_reminder:
-      "مرحباً {patient}، معك عيادة النيل. تذكير بموعدك مع {doctor} يوم {date} الساعة {time} في {branch}. أرسل «تأكيد» لتأكيد الموعد أو «إلغاء» لإلغائه.",
-    sms_reminder: "عيادة النيل: تذكير بموعدك مع {doctor} يوم {date} الساعة {time}. للحجز أو التعديل اتصل 0227543210.",
+      "مرحباً {patient}، معك عيادة النيل. تذكير بموعدك مع {doctor} يوم {date} الساعة {time} في {branch}.\nلتأكيد الموعد أو إلغائه بضغطة واحدة: {link}",
+    sms_reminder: "عيادة النيل: تذكير بموعدك مع {doctor} يوم {date} الساعة {time}. للتأكيد أو الإلغاء: {link}",
     whatsapp_confirm: "تم تأكيد موعدك مع {doctor} يوم {date} الساعة {time}. نتمنى لك دوام الصحة والعافية.",
     whatsapp_reschedule: "تم إعادة جدولة موعدك مع {doctor} إلى يوم {date} الساعة {time}.",
     high_risk_call: "مكالمة تأكيد للموعد يوم {date} الساعة {time} مع {doctor} — أولوية عالية.",

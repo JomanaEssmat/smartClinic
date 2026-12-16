@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Users, MessageSquareText, Gauge, ScrollText, ShieldCheck, Database } from "lucide-react";
-import { getCurrentUser, can } from "@/lib/auth";
-import { countAudit, getSetting, getThresholds, listAudit, listDoctors, listUsers } from "@/lib/queries";
+import { getCurrentUser, can, isProtectedDemoUser } from "@/lib/auth";
+import { countAudit, getSetting, getThresholds, listAudit, listBranches, listDoctors, listUsers } from "@/lib/queries";
 import { Avatar } from "@/components/ui/avatar";
 import { UserRoleSelect } from "@/components/app/user-role-select";
+import { AddUserButton, UserActions } from "@/components/app/user-admin";
 import { TemplatesForm, ThresholdsForm } from "@/components/app/settings-forms";
 import { ROLE_LABEL, relativeTimeAr } from "@/lib/format";
 import { displayDateAr, todayStr } from "@/lib/time";
@@ -32,9 +33,11 @@ export default async function SettingsPage({
   const tab = TABS.some((t) => t.id === sp.tab) ? sp.tab! : "users";
   const q = (sp.q ?? "").trim();
 
-  const [users, doctors, thresholds, templates, audit, auditCount] = await Promise.all([
+  const isAdmin = can(user.role, "users");
+  const [users, doctors, branches, thresholds, templates, audit, auditCount] = await Promise.all([
     listUsers(),
     listDoctors(),
+    listBranches(),
     getThresholds(),
     getSetting<Record<string, string>>("templates", {}),
     listAudit(60, q),
@@ -79,12 +82,22 @@ export default async function SettingsPage({
               <div>
                 <h2 className="text-sm font-semibold text-ink">المستخدمون</h2>
                 <p className="text-[11px] text-ink-muted">
-                  كل تغيير دور يُسجَّل في سجل التدقيق. مبدأ أقل صلاحية مطبق على مستوى الـ API.
+                  {isAdmin
+                    ? "كل تغيير يُسجَّل في سجل التدقيق. إيقاف حساب أو تغيير كلمة مروره يسجّل خروجه من كل الأجهزة."
+                    : "إدارة المستخدمين متاحة لمدير النظام فقط."}
                 </p>
               </div>
-              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-semibold text-ink-soft">
-                {users.length} مستخدمين
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[10px] font-semibold text-ink-soft">
+                  {users.length} مستخدمين
+                </span>
+                {isAdmin && (
+                  <AddUserButton
+                    doctors={doctors.map((d) => ({ id: d.id, name: d.name }))}
+                    branches={branches.map((b) => ({ id: b.id, name: b.name }))}
+                  />
+                )}
+              </div>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full min-w-[720px] text-right text-sm">
@@ -94,11 +107,15 @@ export default async function SettingsPage({
                     <th className="px-4 py-2.5 font-medium">البريد</th>
                     <th className="px-4 py-2.5 font-medium">الطبيب المرتبط</th>
                     <th className="px-4 py-2.5 font-medium">الدور</th>
+                    <th className="px-4 py-2.5 font-medium">الحالة</th>
+                    {isAdmin && <th className="px-4 py-2.5 font-medium">إجراءات</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line/70">
-                  {users.map((u) => (
-                    <tr key={u.id} className="hover:bg-slate-50/60">
+                  {users.map((u) => {
+                    const locked = u.id === user.id || isProtectedDemoUser(u.id);
+                    return (
+                    <tr key={u.id} className={cn("hover:bg-slate-50/60", !u.active && "opacity-60")}>
                       <td className="px-4 py-2.5">
                         <div className="flex items-center gap-2">
                           <Avatar name={u.name} color={u.avatarColor} size="sm" />
@@ -114,14 +131,29 @@ export default async function SettingsPage({
                           : "—"}
                       </td>
                       <td className="px-4 py-2.5">
-                        <UserRoleSelect
-                          userId={u.id}
-                          role={u.role}
-                          disabled={u.id === user.id || user.role !== "admin"}
-                        />
+                        <UserRoleSelect userId={u.id} role={u.role} disabled={locked || !isAdmin} />
                       </td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={cn(
+                            "rounded-full px-2 py-0.5 text-[10px] font-medium",
+                            u.active ? "bg-emerald-50 text-emerald-700" : "bg-slate-100 text-ink-muted"
+                          )}
+                        >
+                          {u.active ? "نشط" : "موقوف"}
+                        </span>
+                        {isProtectedDemoUser(u.id) && (
+                          <span className="ms-1.5 text-[9px] text-ink-muted">حساب تجريبي محمي</span>
+                        )}
+                      </td>
+                      {isAdmin && (
+                        <td className="px-4 py-2.5">
+                          <UserActions userId={u.id} name={u.name} active={u.active} disabled={locked} />
+                        </td>
+                      )}
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -48,7 +48,7 @@ export function TemplatesForm({ initial }: { initial: Record<string, string> }) 
       <div className="rounded-2xl border border-line bg-white p-4 shadow-card">
         <h2 className="text-sm font-semibold text-ink">قوالب الرسائل</h2>
         <p className="mt-0.5 text-[11px] text-ink-muted">
-          المتغيرات المتاحة: {"{patient}"} {"{doctor}"} {"{date}"} {"{time}"} {"{branch}"}
+          المتغيرات المتاحة: {"{patient}"} {"{doctor}"} {"{date}"} {"{time}"} {"{branch}"} {"{link}"} (رابط التأكيد أو الإلغاء للمريض)
         </p>
         <div className="mt-4 space-y-3">
           {TEMPLATE_META.map((t) => (
