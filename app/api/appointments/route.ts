@@ -2,128 +2,85 @@ import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, can } from "@/lib/auth";
 import {
   createAppointment,
-  doctorNoShowRate,
   findConflict,
   findPatientConflict,
   getDoctor,
   getPatient,
-  listAppointments,
+  listSlots,
   logAction,
+  scoreAppointment,
 } from "@/lib/queries";
-import { getDb, getSetting } from "@/lib/db";
-import { scoreNoShow, DEFAULT_THRESHOLDS } from "@/lib/ml";
-import { addMinutes, diffDays, slotsForDay, todayStr, weekdayOf } from "@/lib/time";
-import type { Channel, VisitType } from "@/lib/types";
+import { checkBookingSlot } from "@/lib/rules";
+import { addMinutes, nowStamp } from "@/lib/time";
+import { jsonError, parseBody, parseQuery } from "@/lib/http";
+import { bookingSchema, previewQuerySchema, slotsQuerySchema } from "@/lib/validation";
 
+/**
+ * GET ?doctorId&date[&patientId]          -> the doctor's slots that day, with availability
+ * GET ?preview=1&patientId&doctorId&date&time[&visitType&channel] -> risk score before booking
+ */
 export async function GET(req: NextRequest) {
   const user = await getCurrentUser();
-  if (!user) return NextResponse.json({ ok: false }, { status: 401 });
+  if (!user) return jsonError("غير مسجل الدخول", 401);
   const sp = req.nextUrl.searchParams;
 
   if (sp.get("preview") === "1") {
-    const patientId = sp.get("patientId") ?? "";
-    const doctorId = sp.get("doctorId") ?? "";
-    const date = sp.get("date") ?? "";
-    const time = sp.get("time") ?? "";
-    const doctor = getDoctor(doctorId);
-    const patient = getPatient(patientId);
-    if (!doctor || !patient) {
-      return NextResponse.json({ ok: false, error: "بيانات غير صالحة" }, { status: 400 });
-    }
-    const start = `${date} ${time}`;
+    if (!can(user.role, "book")) return jsonError("غير مصرح", 403);
+    sp.delete("preview");
+    const parsed = parseQuery(sp, previewQuerySchema);
+    if (!parsed.ok) return parsed.response;
+    const q = parsed.data;
+    const [doctor, patient] = await Promise.all([getDoctor(q.doctorId), getPatient(q.patientId)]);
+    if (!doctor || !patient) return jsonError("بيانات غير صالحة", 400);
+
+    const slotError = checkBookingSlot(doctor, q.date, q.time, nowStamp());
+    if (slotError) return jsonError(slotError, 400);
+    const start = `${q.date} ${q.time}`;
     const end = addMinutes(start, doctor.durationMin);
-    if (findConflict(doctorId, start, end)) {
-      return NextResponse.json({ ok: false, error: "هذا الوقت محجوز مسبقًا" }, { status: 409 });
-    }
-    if (findPatientConflict(patientId, start, end)) {
-      return NextResponse.json({ ok: false, error: "للمريض موعد آخر في نفس الوقت" }, { status: 409 });
-    }
-    const result = scoreNoShow(
-      {
-        leadDays: diffDays(todayStr(), date),
-        dayOfWeek: weekdayOf(date),
-        hour: Number(time.split(":")[0]),
-        visitType: (sp.get("visitType") as VisitType) || "followup",
-        channel: (sp.get("channel") as Channel) || "whatsapp",
-        reschedules: 0,
-        priorNoShowRate: patient.noShowRate,
-        totalVisits: patient.totalVisits,
-        daysSinceLastVisit: patient.lastVisit ? diffDays(patient.lastVisit.split(" ")[0], date) : null,
-        doctorNoShowRate: doctorNoShowRate(doctorId),
-        confirmed: false,
-        remindersSent: 0,
-      },
-      getSetting(getDb(), "thresholds", DEFAULT_THRESHOLDS)
-    );
+    if (await findConflict(doctor.id, start, end)) return jsonError("هذا الوقت محجوز مسبقًا", 409);
+    if (await findPatientConflict(patient.id, start, end)) return jsonError("للمريض موعد آخر في نفس الوقت", 409);
+
+    const result = await scoreAppointment({
+      patient,
+      doctorId: doctor.id,
+      date: q.date,
+      time: q.time,
+      visitType: q.visitType,
+      channel: q.channel,
+      reschedules: 0,
+      confirmed: false,
+      remindersSent: 0,
+    });
     return NextResponse.json({ ok: true, result });
   }
 
-  const doctorId = sp.get("doctorId") ?? "";
-  const patientId = sp.get("patientId") ?? "";
-  const date = sp.get("date") ?? todayStr();
-  const doctor = getDoctor(doctorId);
-  if (!doctor) return NextResponse.json({ ok: false, error: "طبيب غير موجود" }, { status: 404 });
-
-  const slots = slotsForDay(doctor.schedule, weekdayOf(date), doctor.durationMin);
-  const booked = listAppointments({
-    date,
-    doctorId,
-    statuses: ["booked", "confirmed", "arrived", "in_consultation"],
-  });
-  const patientBooked = patientId
-    ? listAppointments({
-        date,
-        patientId,
-        statuses: ["booked", "confirmed", "arrived", "in_consultation"],
-      })
-    : [];
-
-  const payload = slots.map((time) => {
-    const start = `${date} ${time}`;
-    const end = addMinutes(start, doctor.durationMin);
-    const doctorTaken = booked.some((b) => b.start < end && b.end > start);
-    const patientTaken = patientBooked.some((b) => b.start < end && b.end > start);
-    return { time, available: !doctorTaken && !patientTaken };
-  });
-
-  return NextResponse.json({ ok: true, slots: payload, duration: doctor.durationMin });
+  const parsed = parseQuery(sp, slotsQuerySchema);
+  if (!parsed.ok) return parsed.response;
+  const doctor = await getDoctor(parsed.data.doctorId);
+  if (!doctor) return jsonError("طبيب غير موجود", 404);
+  const slots = await listSlots(doctor, parsed.data.date, parsed.data.patientId);
+  return NextResponse.json({ ok: true, slots, duration: doctor.durationMin });
 }
 
 export async function POST(req: NextRequest) {
   const user = await getCurrentUser();
-  if (!user || !can(user.role, "book")) {
-    return NextResponse.json({ ok: false, error: "غير مصرح لك بالحجز" }, { status: 403 });
-  }
-  const body = await req.json().catch(() => null);
-  const { patientId, doctorId, date, time, visitType, channel, notes } = body ?? {};
+  if (!user || !can(user.role, "book")) return jsonError("غير مصرح لك بالحجز", 403);
 
-  if (!patientId || !doctorId || !date || !time) {
-    return NextResponse.json({ ok: false, error: "بيانات الحجز ناقصة" }, { status: 400 });
-  }
+  const parsed = await parseBody(req, bookingSchema);
+  if (!parsed.ok) return parsed.response;
 
-  const result = createAppointment({
-    patientId: String(patientId),
-    doctorId: String(doctorId),
-    date: String(date),
-    time: String(time),
-    visitType: (visitType as VisitType) || "followup",
-    channel: (channel as Channel) || "whatsapp",
-    notes: notes ? String(notes) : "",
-  });
+  const result = await createAppointment(parsed.data);
+  if (!result.ok) return jsonError(result.error, result.status);
 
-  if (!result.ok) {
-    return NextResponse.json({ ok: false, error: result.error }, { status: 409 });
-  }
-
-  logAction(
+  const appt = result.appointment;
+  await logAction(
     user.id,
     user.name,
     user.role,
     "حجز موعد",
     "appointment",
-    result.appointment.id,
-    `حجز موعد للمريض ${result.appointment.patientName} مع ${result.appointment.doctorName} في ${result.appointment.start}`
+    appt.id,
+    `حجز موعد للمريض ${appt.patientName} مع ${appt.doctorName} في ${appt.start}`
   );
-
-  return NextResponse.json({ ok: true, appointment: result.appointment });
+  return NextResponse.json({ ok: true, appointment: appt });
 }

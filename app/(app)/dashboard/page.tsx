@@ -34,9 +34,11 @@ export default async function DashboardPage({
   const branchId = sp.branch && sp.branch !== "all" ? sp.branch : "all";
   const doctorId = sp.doctor && sp.doctor !== "all" ? sp.doctor : "all";
 
-  const data = getDashboard(days, branchId, doctorId);
-  const doctors = listDoctors();
-  const branches = listBranches();
+  const [data, doctors, branches] = await Promise.all([
+    getDashboard(days, branchId, doctorId),
+    listDoctors(),
+    listBranches(),
+  ]);
 
   const delta = (data.kpis.noShowRate - data.kpis.noShowRatePrev) * 100;
 

@@ -1,108 +1,230 @@
-import { getDb, all, one, run } from "./db";
+/**
+ * Data access and booking logic. Every function here talks to PostgreSQL
+ * through Drizzle and returns plain objects shaped like the types in ./types.
+ */
+import {
+  and,
+  asc,
+  desc,
+  eq,
+  gt,
+  gte,
+  ilike,
+  inArray,
+  lt,
+  lte,
+  ne,
+  or,
+  sql,
+  type AnyColumn,
+  type SQL,
+} from "drizzle-orm";
+import { getDb, type Conn } from "./db";
+import {
+  appointments,
+  auditLogs,
+  branches,
+  doctors,
+  patients,
+  reminders,
+  settings,
+  users,
+  waitlist,
+} from "./db/schema";
 import type {
   Appointment,
   AppointmentStatus,
+  AuditLog,
   Branch,
+  Channel,
   Doctor,
   DoctorUtil,
   HeatCell,
   Insight,
   Kpis,
   Patient,
-  RiskBand,
+  Role,
   TrendPoint,
-  WaitlistEntry,
-  AuditLog,
-  Channel,
+  User,
   VisitType,
+  WaitlistEntry,
 } from "./types";
 import { addDays, addMinutes, diffDays, nowStamp, slotsForDay, todayStr, weekdayOf } from "./time";
-import { scoreNoShow, MODEL_VERSION, DEFAULT_THRESHOLDS, bandFor, suggestedAction } from "./ml";
-import { getSetting, setSetting } from "./db";
-import { maskPhone, riskOf } from "./format";
+import { scoreNoShow, MODEL_VERSION, DEFAULT_THRESHOLDS, bandFor, suggestedAction, type ScoreResult } from "./ml";
+import { maskPhone, riskOf, STATUS_LABEL } from "./format";
+import { ACTIVE_STATUSES, RESCHEDULABLE_STATUSES, checkBookingSlot, checkStatusChange } from "./rules";
 
-type Row = Record<string, unknown>;
+export const CLINIC_TZ = "Africa/Cairo";
 
-const APPT_SELECT = `
-  SELECT a.*, p.name AS patient_name, p.phone AS patient_phone,
-         d.name AS doctor_name, d.specialty AS doctor_specialty, d.color AS doctor_color, d.room AS room
-  FROM appointments a
-  JOIN patients p ON p.id = a.patient_id
-  JOIN doctors d ON d.id = a.doctor_id
-`;
+/** Result of a write that can fail for a business reason. `status` is the HTTP status to return. */
+export type Result<T> = ({ ok: true } & T) | { ok: false; error: string; status: number };
 
-export function mapAppointment(r: Row): Appointment {
-  return {
-    id: r.id as string,
-    patientId: r.patient_id as string,
-    doctorId: r.doctor_id as string,
-    branchId: r.branch_id as string,
-    start: r.start_time as string,
-    end: r.end_time as string,
-    status: r.status as AppointmentStatus,
-    visitType: r.visit_type as VisitType,
-    channel: r.channel as Channel,
-    riskScore: Number(r.risk_score ?? 0),
-    riskBand: r.risk_band as RiskBand,
-    riskFactors: safeParse<RiskFactor[]>(r.risk_factors as string, []),
-    modelVersion: r.model_version as string,
-    leadDays: Number(r.lead_days ?? 0),
-    reschedules: Number(r.reschedules ?? 0),
-    remindersSent: Number(r.reminders_sent ?? 0),
-    confirmed: Number(r.confirmed) === 1,
-    waitMinutes: r.wait_minutes === null ? null : Number(r.wait_minutes),
-    notes: (r.notes as string) ?? "",
-    createdAt: r.created_at as string,
-    patientName: r.patient_name as string,
-    patientPhone: r.patient_phone as string,
-    doctorName: r.doctor_name as string,
-    doctorSpecialty: r.doctor_specialty as string,
-    doctorColor: r.doctor_color as string,
-    room: r.room as string,
-  };
-}
+// ---------------- SQL helpers ----------------
 
-import type { RiskFactor } from "./types";
+/** Clinic wall-clock timestamp column -> "YYYY-MM-DD HH:MM". */
+const localStamp = (col: AnyColumn | SQL) => sql<string>`to_char(${col}, 'YYYY-MM-DD HH24:MI')`;
 
-function safeParse<T>(value: string | null | undefined, fallback: T): T {
-  if (!value) return fallback;
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    return fallback;
+/** timestamptz column -> clinic-local "YYYY-MM-DD HH:MM". */
+const cairoStamp = (col: AnyColumn | SQL) =>
+  sql<string>`to_char(${col} AT TIME ZONE 'Africa/Cairo', 'YYYY-MM-DD HH24:MI')`;
+
+/** Clinic-local "YYYY-MM-DD HH:MM" -> timestamptz, for comparing or inserting instants. */
+export const cairoInstant = (stamp: string) => sql`(${stamp}::timestamp AT TIME ZONE 'Africa/Cairo')`;
+
+/** Finds the PostgreSQL error behind a (possibly wrapped) driver error. */
+function pgError(e: unknown): { code: string; constraint?: string } | null {
+  let cur: unknown = e;
+  for (let i = 0; i < 4 && cur && typeof cur === "object"; i++) {
+    const c = cur as { code?: unknown; constraint?: unknown; cause?: unknown };
+    if (typeof c.code === "string" && /^[0-9A-Z]{5}$/.test(c.code)) {
+      return { code: c.code, constraint: typeof c.constraint === "string" ? c.constraint : undefined };
+    }
+    cur = c.cause;
   }
+  return null;
 }
 
-// ---------------- Doctors ----------------
-
-export function mapDoctor(r: Row): Doctor {
-  return {
-    id: r.id as string,
-    name: r.name as string,
-    specialty: r.specialty as string,
-    room: r.room as string,
-    branchId: r.branch_id as string,
-    durationMin: Number(r.duration_min),
-    color: r.color as string,
-    maxPerDay: Number(r.max_per_day),
-    schedule: safeParse<Record<string, { start: string; end: string }>>(r.schedule as string, {}),
-  };
+/** Maps a double-booking constraint violation to a message, or null for any other error. */
+function overlapMessage(e: unknown): string | null {
+  const err = pgError(e);
+  if (err?.code !== "23P01") return null;
+  if (err.constraint === "appointments_no_patient_overlap") return "للمريض موعد آخر في نفس الوقت";
+  return "هذا الوقت محجوز مسبقًا لنفس الطبيب";
 }
 
-export function listDoctors(): Doctor[] {
-  return all<Row>(getDb(), "SELECT * FROM doctors ORDER BY id").map(mapDoctor);
+// ---------------- Settings ----------------
+
+export async function getSetting<T>(key: string, fallback: T, conn?: Conn): Promise<T> {
+  const db = conn ?? (await getDb());
+  const [row] = await db.select({ value: settings.value }).from(settings).where(eq(settings.key, key)).limit(1);
+  return row ? (row.value as T) : fallback;
 }
 
-export function getDoctor(id: string): Doctor | null {
-  const r = one<Row>(getDb(), "SELECT * FROM doctors WHERE id = ?", id);
-  return r ? mapDoctor(r) : null;
+export async function setSetting(key: string, value: unknown, conn?: Conn): Promise<void> {
+  const db = conn ?? (await getDb());
+  await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
 }
 
-export function listBranches(): Branch[] {
-  return all<Branch>(getDb(), "SELECT * FROM branches ORDER BY id");
+export function getThresholds(conn?: Conn) {
+  return getSetting("thresholds", DEFAULT_THRESHOLDS, conn);
+}
+
+// ---------------- Users ----------------
+
+const userFields = {
+  id: users.id,
+  name: users.name,
+  email: users.email,
+  role: users.role,
+  doctorId: users.doctorId,
+  branchId: users.branchId,
+  avatarColor: users.avatarColor,
+};
+
+export async function getUserById(id: string): Promise<User | null> {
+  const db = await getDb();
+  const [row] = await db.select(userFields).from(users).where(eq(users.id, id)).limit(1);
+  return row ?? null;
+}
+
+export async function getUserForLogin(email: string): Promise<(User & { passwordHash: string }) | null> {
+  const db = await getDb();
+  const [row] = await db
+    .select({ ...userFields, passwordHash: users.passwordHash })
+    .from(users)
+    .where(eq(users.email, email.trim().toLowerCase()))
+    .limit(1);
+  return row ?? null;
+}
+
+export async function listUsers(): Promise<User[]> {
+  const db = await getDb();
+  return db.select(userFields).from(users).orderBy(asc(users.createdAt), asc(users.id));
+}
+
+export async function updateUserRole(userId: string, role: Role): Promise<Result<{ name: string }>> {
+  const db = await getDb();
+  const [target] = await db
+    .select({ name: users.name, doctorId: users.doctorId })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!target) return { ok: false, error: "المستخدم غير موجود", status: 404 };
+  if (role === "doctor" && !target.doctorId) {
+    return { ok: false, error: "لا يمكن منح دور الطبيب لمستخدم غير مرتبط بملف طبيب", status: 400 };
+  }
+  await db.update(users).set({ role }).where(eq(users.id, userId));
+  return { ok: true, name: target.name };
+}
+
+// ---------------- Doctors & branches ----------------
+
+const doctorFields = {
+  id: doctors.id,
+  name: doctors.name,
+  specialty: doctors.specialty,
+  room: doctors.room,
+  branchId: doctors.branchId,
+  durationMin: doctors.durationMin,
+  color: doctors.color,
+  maxPerDay: doctors.maxPerDay,
+  schedule: doctors.schedule,
+};
+
+export async function listDoctors(): Promise<Doctor[]> {
+  const db = await getDb();
+  return db.select(doctorFields).from(doctors).orderBy(asc(doctors.id));
+}
+
+export async function getDoctor(id: string): Promise<Doctor | null> {
+  const db = await getDb();
+  const [row] = await db.select(doctorFields).from(doctors).where(eq(doctors.id, id)).limit(1);
+  return row ?? null;
+}
+
+export async function listBranches(): Promise<Branch[]> {
+  const db = await getDb();
+  return db.select().from(branches).orderBy(asc(branches.id));
 }
 
 // ---------------- Appointments ----------------
+
+const appointmentFields = {
+  id: appointments.id,
+  patientId: appointments.patientId,
+  doctorId: appointments.doctorId,
+  branchId: appointments.branchId,
+  start: localStamp(appointments.startAt),
+  end: localStamp(appointments.endAt),
+  status: appointments.status,
+  visitType: appointments.visitType,
+  channel: appointments.channel,
+  riskScore: appointments.riskScore,
+  riskBand: appointments.riskBand,
+  riskFactors: appointments.riskFactors,
+  modelVersion: appointments.modelVersion,
+  leadDays: appointments.leadDays,
+  reschedules: appointments.reschedules,
+  remindersSent: appointments.remindersSent,
+  confirmed: appointments.confirmed,
+  waitMinutes: appointments.waitMinutes,
+  notes: appointments.notes,
+  createdAt: cairoStamp(appointments.createdAt),
+  patientName: patients.name,
+  patientPhone: patients.phone,
+  doctorName: doctors.name,
+  doctorSpecialty: doctors.specialty,
+  doctorColor: doctors.color,
+  room: doctors.room,
+};
+
+function selectAppointments(db: Conn) {
+  return db
+    .select(appointmentFields)
+    .from(appointments)
+    .innerJoin(patients, eq(patients.id, appointments.patientId))
+    .innerJoin(doctors, eq(doctors.id, appointments.doctorId));
+}
 
 export interface AppointmentQuery {
   date?: string;
@@ -115,175 +237,273 @@ export interface AppointmentQuery {
   limit?: number;
 }
 
-export function listAppointments(q: AppointmentQuery = {}): Appointment[] {
-  const clauses: string[] = [];
-  const params: unknown[] = [];
+function appointmentConditions(q: AppointmentQuery): SQL | undefined {
+  const conds: SQL[] = [];
   if (q.date) {
-    clauses.push("a.start_time LIKE ?");
-    params.push(`${q.date} %`);
+    conds.push(gte(appointments.startAt, `${q.date} 00:00`));
+    conds.push(lt(appointments.startAt, `${addDays(q.date, 1)} 00:00`));
   }
-  if (q.from) {
-    clauses.push("a.start_time >= ?");
-    params.push(q.from);
-  }
-  if (q.to) {
-    clauses.push("a.start_time <= ?");
-    params.push(q.to);
-  }
-  if (q.doctorId) {
-    clauses.push("a.doctor_id = ?");
-    params.push(q.doctorId);
-  }
-  if (q.patientId) {
-    clauses.push("a.patient_id = ?");
-    params.push(q.patientId);
-  }
-  if (q.branchId) {
-    clauses.push("a.branch_id = ?");
-    params.push(q.branchId);
-  }
-  if (q.statuses?.length) {
-    clauses.push(`a.status IN (${q.statuses.map(() => "?").join(",")})`);
-    params.push(...q.statuses);
-  }
-  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-  const sql = `${APPT_SELECT} ${where} ORDER BY a.start_time ASC ${q.limit ? `LIMIT ${q.limit}` : ""}`;
-  return all<Row>(getDb(), sql, ...params).map(mapAppointment);
+  if (q.from) conds.push(gte(appointments.startAt, q.from));
+  if (q.to) conds.push(lte(appointments.startAt, q.to));
+  if (q.doctorId) conds.push(eq(appointments.doctorId, q.doctorId));
+  if (q.patientId) conds.push(eq(appointments.patientId, q.patientId));
+  if (q.branchId) conds.push(eq(appointments.branchId, q.branchId));
+  if (q.statuses?.length) conds.push(inArray(appointments.status, q.statuses));
+  return and(...conds);
 }
 
-export function getAppointment(id: string): Appointment | null {
-  const r = one<Row>(getDb(), `${APPT_SELECT} WHERE a.id = ?`, id);
-  return r ? mapAppointment(r) : null;
+export async function listAppointments(q: AppointmentQuery = {}): Promise<Appointment[]> {
+  const db = await getDb();
+  const query = selectAppointments(db)
+    .where(appointmentConditions(q))
+    .orderBy(asc(appointments.startAt), asc(appointments.id))
+    .$dynamic();
+  return q.limit ? query.limit(q.limit) : query;
 }
 
-const ACTIVE_STATUSES: AppointmentStatus[] = ["booked", "confirmed", "arrived", "in_consultation"];
+export async function getAppointment(id: string): Promise<Appointment | null> {
+  const db = await getDb();
+  const [row] = await selectAppointments(db).where(eq(appointments.id, id)).limit(1);
+  return row ?? null;
+}
 
-export function findConflict(
-  doctorId: string,
+async function findOverlap(
+  column: typeof appointments.doctorId | typeof appointments.patientId,
+  value: string,
   start: string,
   end: string,
   excludeId?: string
-): Appointment | null {
-  const rows = all<Row>(
-    getDb(),
-    `${APPT_SELECT} WHERE a.doctor_id = ? AND a.status IN ('booked','confirmed','arrived','in_consultation')
-     AND a.start_time < ? AND a.end_time > ? ${excludeId ? "AND a.id <> ?" : ""}`,
-    doctorId,
-    end,
-    start,
-    ...(excludeId ? [excludeId] : [])
-  );
-  return rows.length ? mapAppointment(rows[0]) : null;
+): Promise<boolean> {
+  const db = await getDb();
+  const rows = await db
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(
+      and(
+        eq(column, value),
+        inArray(appointments.status, ACTIVE_STATUSES),
+        lt(appointments.startAt, end),
+        gt(appointments.endAt, start),
+        excludeId ? ne(appointments.id, excludeId) : undefined
+      )
+    )
+    .limit(1);
+  return rows.length > 0;
 }
 
-export function findPatientConflict(
-  patientId: string,
-  start: string,
-  end: string,
-  excludeId?: string
-): Appointment | null {
-  const rows = all<Row>(
-    getDb(),
-    `${APPT_SELECT} WHERE a.patient_id = ? AND a.status IN ('booked','confirmed','arrived','in_consultation')
-     AND a.start_time < ? AND a.end_time > ? ${excludeId ? "AND a.id <> ?" : ""}`,
-    patientId,
-    end,
-    start,
-    ...(excludeId ? [excludeId] : [])
-  );
-  return rows.length ? mapAppointment(rows[0]) : null;
+export function findConflict(doctorId: string, start: string, end: string, excludeId?: string) {
+  return findOverlap(appointments.doctorId, doctorId, start, end, excludeId);
+}
+
+export function findPatientConflict(patientId: string, start: string, end: string, excludeId?: string) {
+  return findOverlap(appointments.patientId, patientId, start, end, excludeId);
+}
+
+/** Slots of one doctor on one day, with availability for the doctor and (optionally) the patient. */
+export async function listSlots(
+  doctor: Doctor,
+  date: string,
+  patientId?: string
+): Promise<{ time: string; available: boolean }[]> {
+  const slots = slotsForDay(doctor.schedule, weekdayOf(date), doctor.durationMin);
+  const [booked, patientBooked] = await Promise.all([
+    listAppointments({ date, doctorId: doctor.id, statuses: ACTIVE_STATUSES }),
+    patientId ? listAppointments({ date, patientId, statuses: ACTIVE_STATUSES }) : Promise.resolve([]),
+  ]);
+  const now = nowStamp();
+  return slots.map((time) => {
+    const start = `${date} ${time}`;
+    const end = addMinutes(start, doctor.durationMin);
+    const taken = [...booked, ...patientBooked].some((b) => b.start < end && b.end > start);
+    return { time, available: !taken && end > now };
+  });
 }
 
 // ---------------- Patients ----------------
 
-const PATIENT_SELECT = `
-  SELECT p.*,
-    (SELECT COUNT(*) FROM appointments a WHERE a.patient_id = p.id
-       AND a.start_time >= ? AND a.status IN ('booked','confirmed','arrived','in_consultation')) AS upcoming_count,
-    (SELECT MAX(a.risk_score) FROM appointments a WHERE a.patient_id = p.id
-       AND a.start_time >= ? AND a.status IN ('booked','confirmed','arrived','in_consultation')) AS upcoming_risk
-  FROM patients p
-`;
-
-export interface PatientRow extends Row {
-  upcoming_count: number;
-  upcoming_risk: number | null;
+/**
+ * Attendance statistics are computed from the appointments table on every read,
+ * never stored on the patient, so they can never drift out of date.
+ */
+function patientStats(db: Conn, now: string) {
+  const active = sql`${appointments.status} IN ('booked', 'confirmed', 'arrived', 'in_consultation')`;
+  return db
+    .select({
+      patientId: appointments.patientId,
+      completed: sql<number>`count(*) FILTER (WHERE ${appointments.status} = 'completed')::int`.as("completed"),
+      noShows: sql<number>`count(*) FILTER (WHERE ${appointments.status} = 'no_show')::int`.as("no_shows"),
+      lastVisit: sql<string | null>`to_char(max(${appointments.startAt}) FILTER (WHERE ${appointments.status} = 'completed'), 'YYYY-MM-DD HH24:MI')`.as(
+        "last_visit"
+      ),
+      upcomingCount: sql<number>`count(*) FILTER (WHERE ${appointments.startAt} >= ${now} AND ${active})::int`.as(
+        "upcoming_count"
+      ),
+      upcomingRisk: sql<number | null>`max(${appointments.riskScore}) FILTER (WHERE ${appointments.startAt} >= ${now} AND ${active})`.as(
+        "upcoming_risk"
+      ),
+    })
+    .from(appointments)
+    .groupBy(appointments.patientId)
+    .as("stats");
 }
 
-export function mapPatient(r: PatientRow): Patient {
-  return {
-    id: r.id as string,
-    name: r.name as string,
-    phone: r.phone as string,
-    nationalId: r.national_id as string,
-    birthYear: Number(r.birth_year),
-    gender: r.gender as "male" | "female",
-    channelPref: r.channel_pref as Channel,
-    consentContact: Number(r.consent_contact) === 1,
-    consentAnalysis: Number(r.consent_analysis) === 1,
-    notes: (r.notes as string) ?? "",
-    createdAt: r.created_at as string,
-    noShowRate: Number(r.no_show_rate ?? 0),
-    totalVisits: Number(r.total_visits ?? 0),
-    lastVisit: r.last_visit as string | null,
-    upcomingCount: Number(r.upcoming_count ?? 0),
-    riskBand: r.upcoming_risk ? riskOf(Number(r.upcoming_risk)) : riskOf(Number(r.no_show_rate ?? 0) * 100),
-  };
+async function selectPatients(where: SQL | undefined, limit?: number): Promise<Patient[]> {
+  const db = await getDb();
+  const stats = patientStats(db, nowStamp());
+  const query = db
+    .select({
+      id: patients.id,
+      name: patients.name,
+      phone: patients.phone,
+      nationalId: patients.nationalId,
+      birthYear: patients.birthYear,
+      gender: patients.gender,
+      channelPref: patients.channelPref,
+      consentContact: patients.consentContact,
+      consentAnalysis: patients.consentAnalysis,
+      notes: patients.notes,
+      createdAt: cairoStamp(patients.createdAt),
+      completed: sql<number>`coalesce(${stats.completed}, 0)`.mapWith(Number),
+      noShows: sql<number>`coalesce(${stats.noShows}, 0)`.mapWith(Number),
+      lastVisit: stats.lastVisit,
+      upcomingCount: sql<number>`coalesce(${stats.upcomingCount}, 0)`.mapWith(Number),
+      upcomingRisk: sql<number | null>`${stats.upcomingRisk}`,
+    })
+    .from(patients)
+    .leftJoin(stats, eq(stats.patientId, patients.id))
+    .where(where)
+    .orderBy(asc(patients.name), asc(patients.id))
+    .$dynamic();
+  const rows = limit ? await query.limit(limit) : await query;
+
+  return rows.map(({ completed, noShows, upcomingRisk, ...p }) => {
+    const finished = completed + noShows;
+    const noShowRate = finished ? noShows / finished : 0;
+    return {
+      ...p,
+      noShowRate,
+      totalVisits: completed,
+      riskBand: upcomingRisk != null ? riskOf(Number(upcomingRisk)) : riskOf(noShowRate * 100),
+    };
+  });
 }
 
-export function listPatients(search = ""): Patient[] {
-  const now = nowStamp();
-  const db = getDb();
-  const where = search
-    ? "WHERE p.name LIKE ? OR p.phone LIKE ? OR p.id LIKE ?"
-    : "";
-  const params = search ? [`%${search}%`, `%${search}%`, `%${search}%`] : [];
-  const rows = all<PatientRow>(
-    db,
-    `${PATIENT_SELECT} ${where} ORDER BY p.name ASC`,
-    now,
-    now,
-    ...params
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+/** Patients of one doctor: anyone with at least one appointment with them. */
+function patientsOfDoctor(db: Conn, doctorId: string): SQL {
+  return inArray(
+    patients.id,
+    db.select({ id: appointments.patientId }).from(appointments).where(eq(appointments.doctorId, doctorId))
   );
-  return rows.map(mapPatient);
 }
 
-export function getPatient(id: string): Patient | null {
-  const now = nowStamp();
-  const row = one<PatientRow>(getDb(), `${PATIENT_SELECT} WHERE p.id = ?`, now, now, id);
-  return row ? mapPatient(row) : null;
+export async function listPatients(
+  search = "",
+  opts: { doctorId?: string | null; limit?: number } = {}
+): Promise<Patient[]> {
+  const db = await getDb();
+  const term = search.trim();
+  const like = `%${escapeLike(term)}%`;
+  return selectPatients(
+    and(
+      term ? or(ilike(patients.name, like), ilike(patients.phone, like), ilike(patients.id, like)) : undefined,
+      opts.doctorId ? patientsOfDoctor(db, opts.doctorId) : undefined
+    ),
+    opts.limit
+  );
 }
 
-export function createPatient(input: {
+export async function getPatient(id: string): Promise<Patient | null> {
+  const [patient] = await selectPatients(eq(patients.id, id), 1);
+  return patient ?? null;
+}
+
+export async function doctorHasPatient(doctorId: string, patientId: string): Promise<boolean> {
+  const db = await getDb();
+  const rows = await db
+    .select({ id: appointments.id })
+    .from(appointments)
+    .where(and(eq(appointments.doctorId, doctorId), eq(appointments.patientId, patientId)))
+    .limit(1);
+  return rows.length > 0;
+}
+
+export interface CreatePatientInput {
   name: string;
   phone: string;
-  nationalId?: string;
-  birthYear?: number;
-  gender?: "male" | "female";
-  channelPref?: Channel;
-  notes?: string;
-}): Patient {
-  const db = getDb();
-  const id = `p${Date.now().toString(36)}`;
-  run(
-    db,
-    `INSERT INTO patients (id, name, phone, national_id, birth_year, gender, channel_pref, consent_contact, consent_analysis, notes, no_show_rate, total_visits, last_visit, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, 0, 0, NULL, ?)`,
-    id,
-    input.name,
-    input.phone,
-    input.nationalId ?? "",
-    input.birthYear ?? 1990,
-    input.gender ?? "male",
-    input.channelPref ?? "whatsapp",
-    input.notes ?? "",
-    nowStamp()
-  );
-  return getPatient(id)!;
+  nationalId: string;
+  birthYear: number | null;
+  gender: "male" | "female" | null;
+  channelPref: Channel;
+  consentContact: boolean;
+  consentAnalysis: boolean;
+  notes: string;
 }
 
-export function updatePatientConsent(id: string, field: "consent_contact" | "consent_analysis", value: boolean): void {
-  run(getDb(), `UPDATE patients SET ${field} = ? WHERE id = ?`, value ? 1 : 0, id);
+export async function createPatient(input: CreatePatientInput): Promise<Patient> {
+  const db = await getDb();
+  const [row] = await db.insert(patients).values(input).returning({ id: patients.id });
+  return (await getPatient(row.id))!;
+}
+
+export async function updatePatientConsent(
+  id: string,
+  field: "consent_contact" | "consent_analysis",
+  value: boolean
+): Promise<boolean> {
+  const db = await getDb();
+  const set = field === "consent_contact" ? { consentContact: value } : { consentAnalysis: value };
+  const rows = await db.update(patients).set(set).where(eq(patients.id, id)).returning({ id: patients.id });
+  return rows.length > 0;
+}
+
+// ---------------- Risk scoring ----------------
+
+export async function doctorNoShowRate(doctorId: string): Promise<number> {
+  const db = await getDb();
+  const [row] = await db
+    .select({
+      rate: sql<number | null>`avg(CASE WHEN ${appointments.status} = 'no_show' THEN 1.0 ELSE 0.0 END)::float8`,
+    })
+    .from(appointments)
+    .where(and(eq(appointments.doctorId, doctorId), inArray(appointments.status, ["completed", "no_show"])));
+  return row?.rate == null ? 0.15 : Number(row.rate);
+}
+
+/** Scores one appointment from the patient's current history and the doctor's no-show rate. */
+export async function scoreAppointment(params: {
+  patient: Patient;
+  doctorId: string;
+  date: string;
+  time: string;
+  visitType: VisitType;
+  channel: Channel;
+  reschedules: number;
+  confirmed: boolean;
+  remindersSent: number;
+}): Promise<ScoreResult> {
+  const [doctorRate, thresholds] = await Promise.all([doctorNoShowRate(params.doctorId), getThresholds()]);
+  const { patient } = params;
+  return scoreNoShow(
+    {
+      leadDays: Math.max(0, diffDays(todayStr(), params.date)),
+      dayOfWeek: weekdayOf(params.date),
+      hour: Number(params.time.split(":")[0]),
+      visitType: params.visitType,
+      channel: params.channel,
+      reschedules: params.reschedules,
+      priorNoShowRate: patient.noShowRate,
+      totalVisits: patient.totalVisits,
+      daysSinceLastVisit: patient.lastVisit ? diffDays(patient.lastVisit.slice(0, 10), params.date) : null,
+      doctorNoShowRate: doctorRate,
+      confirmed: params.confirmed,
+      remindersSent: params.remindersSent,
+    },
+    thresholds
+  );
 }
 
 // ---------------- Booking ----------------
@@ -295,322 +515,351 @@ export interface CreateAppointmentInput {
   time: string;
   visitType: VisitType;
   channel: Channel;
-  notes?: string;
+  notes: string;
 }
 
-export function createAppointment(input: CreateAppointmentInput): { ok: true; appointment: Appointment } | { ok: false; error: string } {
-  const db = getDb();
-  const doctor = getDoctor(input.doctorId);
-  const patient = getPatient(input.patientId);
-  if (!doctor || !patient) return { ok: false, error: "الطبيب أو المريض غير موجود" };
+export async function createAppointment(input: CreateAppointmentInput): Promise<Result<{ appointment: Appointment }>> {
+  const [doctor, patient] = await Promise.all([getDoctor(input.doctorId), getPatient(input.patientId)]);
+  if (!doctor || !patient) return { ok: false, error: "الطبيب أو المريض غير موجود", status: 404 };
+
+  const slotError = checkBookingSlot(doctor, input.date, input.time, nowStamp());
+  if (slotError) return { ok: false, error: slotError, status: 400 };
 
   const start = `${input.date} ${input.time}`;
   const end = addMinutes(start, doctor.durationMin);
-  const conflict = findConflict(input.doctorId, start, end);
-  if (conflict) return { ok: false, error: "هذا الوقت محجوز مسبقًا لنفس الطبيب" };
-  const pConflict = findPatientConflict(input.patientId, start, end);
-  if (pConflict) return { ok: false, error: "للمريض موعد آخر في نفس الوقت" };
+  // Friendly early checks. The database constraints below are the real guarantee.
+  if (await findConflict(doctor.id, start, end)) {
+    return { ok: false, error: "هذا الوقت محجوز مسبقًا لنفس الطبيب", status: 409 };
+  }
+  if (await findPatientConflict(patient.id, start, end)) {
+    return { ok: false, error: "للمريض موعد آخر في نفس الوقت", status: 409 };
+  }
 
-  const thresholds = getSetting(db, "thresholds", DEFAULT_THRESHOLDS);
-  const leadDays = diffDays(todayStr(), input.date);
-  const result = scoreNoShow(
-    {
-      leadDays,
-      dayOfWeek: weekdayOf(input.date),
-      hour: Number(input.time.split(":")[0]),
-      visitType: input.visitType,
-      channel: input.channel,
-      reschedules: 0,
-      priorNoShowRate: patient.noShowRate,
-      totalVisits: patient.totalVisits,
-      daysSinceLastVisit: patient.lastVisit ? diffDays(patient.lastVisit.split(" ")[0], input.date) : null,
-      doctorNoShowRate: doctorNoShowRate(input.doctorId),
-      confirmed: false,
-      remindersSent: 0,
-    },
-    thresholds
-  );
+  const risk = await scoreAppointment({
+    patient,
+    doctorId: doctor.id,
+    date: input.date,
+    time: input.time,
+    visitType: input.visitType,
+    channel: input.channel,
+    reschedules: 0,
+    confirmed: false,
+    remindersSent: 0,
+  });
 
-  const id = `a${Date.now().toString(36)}`;
-  run(
-    db,
-    `INSERT INTO appointments (id, patient_id, doctor_id, branch_id, start_time, end_time, status, visit_type, channel, risk_score, risk_band, risk_factors, model_version, lead_days, reschedules, reminders_sent, confirmed, wait_minutes, notes, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'booked', ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, NULL, ?, ?)`,
-    id,
-    input.patientId,
-    input.doctorId,
-    doctor.branchId,
-    start,
-    end,
-    input.visitType,
-    input.channel,
-    result.score,
-    result.band,
-    JSON.stringify(result.factors),
-    result.modelVersion,
-    leadDays,
-    input.notes ?? "",
-    nowStamp()
-  );
-
-  return { ok: true, appointment: getAppointment(id)! };
+  const db = await getDb();
+  try {
+    const [row] = await db
+      .insert(appointments)
+      .values({
+        patientId: patient.id,
+        doctorId: doctor.id,
+        branchId: doctor.branchId,
+        startAt: start,
+        endAt: end,
+        status: "booked",
+        visitType: input.visitType,
+        channel: input.channel,
+        riskScore: risk.score,
+        riskBand: risk.band,
+        riskFactors: risk.factors,
+        modelVersion: risk.modelVersion,
+        leadDays: Math.max(0, diffDays(todayStr(), input.date)),
+        notes: input.notes,
+      })
+      .returning({ id: appointments.id });
+    return { ok: true, appointment: (await getAppointment(row.id))! };
+  } catch (e) {
+    const message = overlapMessage(e);
+    if (message) return { ok: false, error: message, status: 409 };
+    throw e;
+  }
 }
 
-export function rescheduleAppointment(
+export async function rescheduleAppointment(
   id: string,
   date: string,
   time: string
-): { ok: true; appointment: Appointment } | { ok: false; error: string } {
-  const db = getDb();
-  const appt = getAppointment(id);
-  if (!appt) return { ok: false, error: "الموعد غير موجود" };
-  const doctor = getDoctor(appt.doctorId);
-  if (!doctor) return { ok: false, error: "الطبيب غير موجود" };
+): Promise<Result<{ appointment: Appointment }>> {
+  const appt = await getAppointment(id);
+  if (!appt) return { ok: false, error: "الموعد غير موجود", status: 404 };
+  if (!RESCHEDULABLE_STATUSES.includes(appt.status)) {
+    return { ok: false, error: `لا يمكن إعادة جدولة موعد حالته «${STATUS_LABEL[appt.status]}»`, status: 400 };
+  }
+  const [doctor, patient] = await Promise.all([getDoctor(appt.doctorId), getPatient(appt.patientId)]);
+  if (!doctor || !patient) return { ok: false, error: "الطبيب أو المريض غير موجود", status: 404 };
+
+  const slotError = checkBookingSlot(doctor, date, time, nowStamp());
+  if (slotError) return { ok: false, error: slotError, status: 400 };
+
   const start = `${date} ${time}`;
   const end = addMinutes(start, doctor.durationMin);
+  if (start === appt.start) return { ok: false, error: "اختر وقتًا مختلفًا عن الموعد الحالي", status: 400 };
+  if (await findConflict(doctor.id, start, end, id)) {
+    return { ok: false, error: "هذا الوقت محجوز مسبقًا لنفس الطبيب", status: 409 };
+  }
+  if (await findPatientConflict(patient.id, start, end, id)) {
+    return { ok: false, error: "للمريض موعد آخر في نفس الوقت", status: 409 };
+  }
 
-  const conflict = findConflict(appt.doctorId, start, end, id);
-  if (conflict) return { ok: false, error: "هذا الوقت محجوز مسبقًا لنفس الطبيب" };
-  const pConflict = findPatientConflict(appt.patientId, start, end, id);
-  if (pConflict) return { ok: false, error: "للمريض موعد آخر في نفس الوقت" };
+  const risk = await scoreAppointment({
+    patient,
+    doctorId: doctor.id,
+    date,
+    time,
+    visitType: appt.visitType,
+    channel: appt.channel,
+    reschedules: appt.reschedules + 1,
+    confirmed: false,
+    remindersSent: 0,
+  });
 
-  const patient = getPatient(appt.patientId);
-  const thresholds = getSetting(db, "thresholds", DEFAULT_THRESHOLDS);
-  const leadDays = diffDays(todayStr(), date);
-  const result = scoreNoShow(
-    {
-      leadDays,
-      dayOfWeek: weekdayOf(date),
-      hour: Number(time.split(":")[0]),
-      visitType: appt.visitType,
-      channel: appt.channel,
-      reschedules: appt.reschedules + 1,
-      priorNoShowRate: patient?.noShowRate ?? 0,
-      totalVisits: patient?.totalVisits ?? 0,
-      daysSinceLastVisit: patient?.lastVisit ? diffDays(patient.lastVisit.split(" ")[0], date) : null,
-      doctorNoShowRate: doctorNoShowRate(appt.doctorId),
-      confirmed: false,
-      remindersSent: 0,
-    },
-    thresholds
-  );
-
-  run(
-    db,
-    `UPDATE appointments SET start_time = ?, end_time = ?, lead_days = ?, reschedules = reschedules + 1,
-       status = 'booked', confirmed = 0, reminders_sent = 0, risk_score = ?, risk_band = ?, risk_factors = ?, model_version = ?
-     WHERE id = ?`,
-    start,
-    end,
-    leadDays,
-    result.score,
-    result.band,
-    JSON.stringify(result.factors),
-    result.modelVersion,
-    id
-  );
-  return { ok: true, appointment: getAppointment(id)! };
+  const db = await getDb();
+  try {
+    await db
+      .update(appointments)
+      .set({
+        startAt: start,
+        endAt: end,
+        leadDays: Math.max(0, diffDays(todayStr(), date)),
+        reschedules: sql`${appointments.reschedules} + 1`,
+        status: "booked",
+        confirmed: false,
+        remindersSent: 0,
+        riskScore: risk.score,
+        riskBand: risk.band,
+        riskFactors: risk.factors,
+        modelVersion: risk.modelVersion,
+      })
+      .where(eq(appointments.id, id));
+  } catch (e) {
+    const message = overlapMessage(e);
+    if (message) return { ok: false, error: message, status: 409 };
+    throw e;
+  }
+  return { ok: true, appointment: (await getAppointment(id))! };
 }
 
-export function updateAppointmentStatus(
-  id: string,
-  status: AppointmentStatus
-): { ok: true; appointment: Appointment } | { ok: false; error: string } {
-  const db = getDb();
-  const appt = getAppointment(id);
-  if (!appt) return { ok: false, error: "الموعد غير موجود" };
+/** Validates a status change and computes the new fields, without writing anything. */
+async function planStatusChange(appt: Appointment, status: AppointmentStatus): Promise<Result<{ set: Partial<typeof appointments.$inferInsert> }>> {
+  const error = checkStatusChange(appt, status, nowStamp());
+  if (error) return { ok: false, error, status: 400 };
 
-  const confirmed = status === "confirmed" || status === "arrived" || status === "in_consultation" || status === "completed";
-  const reminders = confirmed ? Math.max(1, appt.remindersSent) : appt.remindersSent;
-  let risk = { score: appt.riskScore, band: appt.riskBand, factors: appt.riskFactors };
-  if (confirmed && !appt.confirmed) {
-    const patient = getPatient(appt.patientId);
-    const thresholds = getSetting(db, "thresholds", DEFAULT_THRESHOLDS);
-    const result = scoreNoShow(
-      {
-        leadDays: appt.leadDays,
-        dayOfWeek: weekdayOf(appt.start.split(" ")[0]),
-        hour: Number(appt.start.split(" ")[1].split(":")[0]),
+  const nowConfirmed = ["confirmed", "arrived", "in_consultation", "completed"].includes(status);
+  const remindersSent = nowConfirmed ? Math.max(1, appt.remindersSent) : appt.remindersSent;
+  const set: Partial<typeof appointments.$inferInsert> = {
+    status,
+    confirmed: nowConfirmed || appt.confirmed,
+    remindersSent,
+  };
+
+  // Confirmation is the strongest protective signal: rescore when it first happens.
+  if (nowConfirmed && !appt.confirmed) {
+    const patient = await getPatient(appt.patientId);
+    if (patient) {
+      const risk = await scoreAppointment({
+        patient,
+        doctorId: appt.doctorId,
+        date: appt.start.slice(0, 10),
+        time: appt.start.slice(11, 16),
         visitType: appt.visitType,
         channel: appt.channel,
         reschedules: appt.reschedules,
-        priorNoShowRate: patient?.noShowRate ?? 0,
-        totalVisits: patient?.totalVisits ?? 0,
-        daysSinceLastVisit: patient?.lastVisit ? diffDays(patient.lastVisit.split(" ")[0], appt.start.split(" ")[0]) : null,
-        doctorNoShowRate: doctorNoShowRate(appt.doctorId),
         confirmed: true,
-        remindersSent: reminders,
-      },
-      thresholds
-    );
-    risk = result;
+        remindersSent,
+      });
+      Object.assign(set, { riskScore: risk.score, riskBand: risk.band, riskFactors: risk.factors });
+    }
+  }
+  return { ok: true, set };
+}
+
+async function applyStatusChange(
+  conn: Conn,
+  id: string,
+  set: Partial<typeof appointments.$inferInsert>
+): Promise<Result<object>> {
+  try {
+    await conn.update(appointments).set(set).where(eq(appointments.id, id));
+    return { ok: true };
+  } catch (e) {
+    // e.g. re-activating a cancelled appointment whose slot was taken meanwhile.
+    const message = overlapMessage(e);
+    if (message) return { ok: false, error: message, status: 409 };
+    throw e;
+  }
+}
+
+export async function updateAppointmentStatus(
+  id: string,
+  status: AppointmentStatus
+): Promise<Result<{ appointment: Appointment }>> {
+  const appt = await getAppointment(id);
+  if (!appt) return { ok: false, error: "الموعد غير موجود", status: 404 };
+  const plan = await planStatusChange(appt, status);
+  if (!plan.ok) return plan;
+  const applied = await applyStatusChange(await getDb(), id, plan.set);
+  if (!applied.ok) return applied;
+  return { ok: true, appointment: (await getAppointment(id))! };
+}
+
+// ---------------- Risk center actions ----------------
+
+export async function listUpcomingRisk(limit = 60): Promise<Appointment[]> {
+  const db = await getDb();
+  return selectAppointments(db)
+    .where(
+      and(
+        gte(appointments.startAt, `${todayStr()} 00:00`),
+        inArray(appointments.status, ["booked", "confirmed"])
+      )
+    )
+    .orderBy(desc(appointments.riskScore), asc(appointments.startAt))
+    .limit(limit);
+}
+
+export type RiskAction = "call" | "remind" | "waitlist" | "confirm";
+
+export async function recordRiskAction(appointmentId: string, action: RiskAction): Promise<Result<object>> {
+  const appt = await getAppointment(appointmentId);
+  if (!appt) return { ok: false, error: "الموعد غير موجود", status: 404 };
+  const patient = await getPatient(appt.patientId);
+  if (!patient) return { ok: false, error: "المريض غير موجود", status: 404 };
+
+  if ((action === "call" || action === "remind") && !patient.consentContact) {
+    return { ok: false, error: "لا توجد موافقة تواصل مسجلة لهذا المريض", status: 409 };
   }
 
-  run(
-    db,
-    `UPDATE appointments SET status = ?, confirmed = ?, reminders_sent = ?, risk_score = ?, risk_band = ?, risk_factors = ?
-     WHERE id = ?`,
-    status,
-    confirmed ? 1 : appt.confirmed ? 1 : 0,
-    reminders,
-    risk.score,
-    risk.band,
-    JSON.stringify(risk.factors),
-    id
-  );
-  return { ok: true, appointment: getAppointment(id)! };
-}
-
-export function doctorNoShowRate(doctorId: string): number {
-  const row = one<{ rate: number }>(
-    getDb(),
-    `SELECT AVG(CASE WHEN status = 'no_show' THEN 1.0 ELSE 0.0 END) AS rate
-     FROM appointments WHERE doctor_id = ? AND status IN ('completed','no_show')`,
-    doctorId
-  );
-  return Number(row?.rate ?? 0.15);
-}
-
-// ---------------- Risk / actions ----------------
-
-export function listUpcomingRisk(limit = 60): Appointment[] {
-  const today = todayStr();
-  return listAppointments({
-    from: `${today} 00:00`,
-    statuses: ["booked", "confirmed"],
-  })
-    .sort((a, b) => b.riskScore - a.riskScore)
-    .slice(0, limit);
-}
-
-export function recordRiskAction(
-  appointmentId: string,
-  action: "call" | "remind" | "waitlist" | "confirm"
-): { ok: boolean; error?: string } {
-  const db = getDb();
-  const appt = getAppointment(appointmentId);
-  if (!appt) return { ok: false, error: "الموعد غير موجود" };
-  const now = nowStamp();
-
-  const patient = getPatient(appt.patientId);
-  if ((action === "call" || action === "remind") && patient && !patient.consentContact) {
-    return { ok: false, error: "لا توجد موافقة تواصل مسجلة لهذا المريض" };
-  }
+  const db = await getDb();
 
   if (action === "call" || action === "confirm") {
-    run(
-      db,
-      "INSERT INTO reminders (id, appointment_id, channel, status, created_at) VALUES (?, ?, 'call', 'done', ?)",
-      `r${Date.now().toString(36)}`,
-      appointmentId,
-      now
-    );
-    const updated = updateAppointmentStatus(appointmentId, "confirmed");
-    if (!updated.ok) return { ok: false, error: updated.error };
-    return { ok: true };
+    const plan = appt.status === "confirmed" ? null : await planStatusChange(appt, "confirmed");
+    if (plan && !plan.ok) return plan;
+    // The confirmation and its log entry are written together or not at all.
+    return db.transaction(async (tx) => {
+      if (plan) {
+        const applied = await applyStatusChange(tx, appointmentId, plan.set);
+        if (!applied.ok) return applied;
+      }
+      await tx.insert(reminders).values({ appointmentId, channel: "call", status: "done" });
+      return { ok: true } as const;
+    });
   }
 
   if (action === "remind") {
-    run(
-      db,
-      "INSERT INTO reminders (id, appointment_id, channel, status, created_at) VALUES (?, ?, ?, 'sent', ?)",
-      `r${Date.now().toString(36)}`,
-      appointmentId,
-      appt.channel === "sms" ? "sms" : "whatsapp",
-      now
-    );
-    run(db, "UPDATE appointments SET reminders_sent = reminders_sent + 1 WHERE id = ?", appointmentId);
+    if (!["booked", "confirmed"].includes(appt.status)) {
+      return { ok: false, error: "لا يمكن إرسال تذكير لموعد بهذه الحالة", status: 400 };
+    }
+    await db.transaction(async (tx) => {
+      await tx
+        .insert(reminders)
+        .values({ appointmentId, channel: appt.channel === "sms" ? "sms" : "whatsapp", status: "sent" });
+      await tx
+        .update(appointments)
+        .set({ remindersSent: sql`${appointments.remindersSent} + 1` })
+        .where(eq(appointments.id, appointmentId));
+    });
     return { ok: true };
   }
 
-  if (action === "waitlist") {
-    const existing = one(
-      db,
-      "SELECT id FROM waitlist WHERE patient_id = ? AND status = 'waiting'",
-      appt.patientId
-    );
-    if (existing) return { ok: false, error: "المريض موجود بالفعل في قائمة الانتظار" };
-    run(
-      db,
-      `INSERT INTO waitlist (id, patient_id, doctor_id, preferred_date, preferred_time, status, created_at)
-       VALUES (?, ?, ?, ?, ?, 'waiting', ?)`,
-      `w${Date.now().toString(36)}`,
-      appt.patientId,
-      appt.doctorId,
-      appt.start.split(" ")[0],
-      appt.start.split(" ")[1],
-      now
-    );
-    return { ok: true };
+  // waitlist
+  try {
+    await db.insert(waitlist).values({
+      patientId: appt.patientId,
+      doctorId: appt.doctorId,
+      preferredDate: appt.start.slice(0, 10),
+      preferredTime: appt.start.slice(11, 16),
+    });
+  } catch (e) {
+    if (pgError(e)?.code === "23505") {
+      return { ok: false, error: "المريض موجود بالفعل في قائمة الانتظار", status: 409 };
+    }
+    throw e;
   }
+  return { ok: true };
+}
 
-  return { ok: false, error: "إجراء غير معروف" };
+export async function countRemindersOn(date: string): Promise<number> {
+  const db = await getDb();
+  const [row] = await db
+    .select({ c: sql<number>`count(*)::int` })
+    .from(reminders)
+    .where(
+      and(
+        gte(reminders.createdAt, cairoInstant(`${date} 00:00`)),
+        lt(reminders.createdAt, cairoInstant(`${addDays(date, 1)} 00:00`))
+      )
+    );
+  return Number(row?.c ?? 0);
 }
 
 // ---------------- Waitlist ----------------
 
-export function listWaitlist(): WaitlistEntry[] {
-  const rows = all<Row>(
-    getDb(),
-    `SELECT w.*, p.name AS patient_name, d.name AS doctor_name
-     FROM waitlist w JOIN patients p ON p.id = w.patient_id JOIN doctors d ON d.id = w.doctor_id
-     WHERE w.status = 'waiting' ORDER BY w.created_at ASC`
-  );
-  return rows.map((r) => ({
-    id: r.id as string,
-    patientId: r.patient_id as string,
-    doctorId: r.doctor_id as string,
-    preferredDate: r.preferred_date as string,
-    preferredTime: r.preferred_time as string,
-    status: r.status as WaitlistEntry["status"],
-    createdAt: r.created_at as string,
-    patientName: r.patient_name as string,
-    doctorName: r.doctor_name as string,
-  }));
+export async function listWaitlist(): Promise<WaitlistEntry[]> {
+  const db = await getDb();
+  return db
+    .select({
+      id: waitlist.id,
+      patientId: waitlist.patientId,
+      doctorId: waitlist.doctorId,
+      preferredDate: waitlist.preferredDate,
+      preferredTime: waitlist.preferredTime,
+      status: waitlist.status,
+      createdAt: cairoStamp(waitlist.createdAt),
+      patientName: patients.name,
+      doctorName: doctors.name,
+    })
+    .from(waitlist)
+    .innerJoin(patients, eq(patients.id, waitlist.patientId))
+    .innerJoin(doctors, eq(doctors.id, waitlist.doctorId))
+    .where(eq(waitlist.status, "waiting"))
+    .orderBy(asc(waitlist.createdAt), asc(waitlist.id));
 }
 
 // ---------------- Audit ----------------
 
-export function logAction(
+export async function logAction(
   actorId: string | null,
   actorName: string,
-  actorRole: string,
+  actorRole: Role,
   action: string,
   entity: string,
   entityId: string,
   details: string
-): void {
-  run(
-    getDb(),
-    `INSERT INTO audit_logs (id, actor_id, actor_name, actor_role, action, entity, entity_id, details, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    `lg${Date.now().toString(36)}${Math.floor(Math.random() * 1000)}`,
-    actorId,
-    actorName,
-    actorRole,
-    action,
-    entity,
-    entityId,
-    details,
-    nowStamp()
-  );
+): Promise<void> {
+  const db = await getDb();
+  await db.insert(auditLogs).values({ actorId, actorName, actorRole, action, entity, entityId, details });
 }
 
-export function listAudit(limit = 40): AuditLog[] {
-  return all<Row>(
-    getDb(),
-    "SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?",
-    limit
-  ).map((r) => ({
-    id: r.id as string,
-    actorName: (r.actor_name as string) ?? "",
-    actorRole: (r.actor_role as AuditLog["actorRole"]) ?? "reception",
-    action: (r.action as string) ?? "",
-    entity: (r.entity as string) ?? "",
-    entityId: (r.entity_id as string) ?? "",
-    details: (r.details as string) ?? "",
-    createdAt: (r.created_at as string) ?? "",
-  }));
+export async function listAudit(limit = 40, search = ""): Promise<AuditLog[]> {
+  const db = await getDb();
+  const term = search.trim();
+  const like = `%${escapeLike(term)}%`;
+  return db
+    .select({
+      id: auditLogs.id,
+      actorName: auditLogs.actorName,
+      actorRole: auditLogs.actorRole,
+      action: auditLogs.action,
+      entity: auditLogs.entity,
+      entityId: auditLogs.entityId,
+      details: auditLogs.details,
+      createdAt: cairoStamp(auditLogs.createdAt),
+    })
+    .from(auditLogs)
+    .where(
+      term
+        ? or(ilike(auditLogs.action, like), ilike(auditLogs.details, like), ilike(auditLogs.actorName, like))
+        : undefined
+    )
+    .orderBy(desc(auditLogs.createdAt))
+    .limit(limit);
+}
+
+export async function countAudit(): Promise<number> {
+  const db = await getDb();
+  const [row] = await db.select({ c: sql<number>`count(*)::int` }).from(auditLogs);
+  return Number(row?.c ?? 0);
 }
 
 // ---------------- Dashboard ----------------
@@ -623,54 +872,55 @@ export interface DashboardData {
   insights: Insight[];
 }
 
-export function getDashboard(days = 7, branchId = "all", doctorId = "all"): DashboardData {
-  const db = getDb();
+const DAY_NAMES = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
+
+async function appointmentsInRange(from: string, to: string | null, branchId: string | null, doctorId: string | null, statuses?: AppointmentStatus[]) {
+  const db = await getDb();
+  return selectAppointments(db).where(
+    and(
+      gte(appointments.startAt, from),
+      to ? lt(appointments.startAt, to) : undefined,
+      branchId ? eq(appointments.branchId, branchId) : undefined,
+      doctorId ? eq(appointments.doctorId, doctorId) : undefined,
+      statuses?.length ? inArray(appointments.status, statuses) : undefined
+    )
+  );
+}
+
+export async function getDashboard(days = 7, branchId = "all", doctorId = "all"): Promise<DashboardData> {
   const today = todayStr();
   const from = addDays(today, -(days - 1));
   const to = addDays(today, 1);
-  const now = nowStamp();
 
   const doctorFilter = doctorId !== "all" ? doctorId : null;
   const branchFilter = branchId !== "all" ? branchId : null;
 
-  const doctorsAll = listDoctors().filter(
+  const doctorsAll = (await listDoctors()).filter(
     (d) => (!doctorFilter || d.id === doctorFilter) && (!branchFilter || d.branchId === branchFilter)
   );
-  const doctorIds = doctorsAll.map((d) => d.id);
 
-  const rangeClause = `a.start_time >= ? AND a.start_time < ?`;
-  const baseParams: unknown[] = [`${from} 00:00`, `${to} 00:00`];
-  if (branchFilter) baseParams.push(branchFilter);
-  const branchClause = branchFilter ? " AND a.branch_id = ?" : "";
-
-  const appointments = all<Row>(
-    db,
-    `${APPT_SELECT} WHERE ${rangeClause}${branchClause}`,
-    ...baseParams
-  ).map(mapAppointment);
-  const scoped = doctorFilter ? appointments.filter((a) => a.doctorId === doctorFilter) : appointments;
+  const prevFrom = addDays(from, -days);
+  const heatFrom = addDays(today, -29);
+  const [scoped, prevScoped, heatScoped, insightScoped] = await Promise.all([
+    appointmentsInRange(`${from} 00:00`, `${to} 00:00`, branchFilter, doctorFilter),
+    appointmentsInRange(`${prevFrom} 00:00`, `${from} 00:00`, branchFilter, doctorFilter),
+    // Heatmap and insights use the last 30 days regardless of the period filter, for stability.
+    appointmentsInRange(`${heatFrom} 00:00`, null, branchFilter, doctorFilter, ["completed", "no_show"]),
+    appointmentsInRange(`${heatFrom} 00:00`, `${to} 00:00`, branchFilter, doctorFilter),
+  ]);
 
   const finished = scoped.filter((a) => a.status === "completed" || a.status === "no_show");
   const noShows = finished.filter((a) => a.status === "no_show").length;
   const noShowRate = finished.length ? noShows / finished.length : 0;
 
-  const prevFrom = addDays(from, -days);
-  const prevParams: unknown[] = [`${prevFrom} 00:00`, `${from} 00:00`];
-  if (branchFilter) prevParams.push(branchFilter);
-  const prevAppts = all<Row>(
-    db,
-    `${APPT_SELECT} WHERE a.start_time >= ? AND a.start_time < ?${branchClause}`,
-    ...prevParams
-  ).map(mapAppointment);
-  const prevScoped = doctorFilter ? prevAppts.filter((a) => a.doctorId === doctorFilter) : prevAppts;
   const prevFinished = prevScoped.filter((a) => a.status === "completed" || a.status === "no_show");
   const prevNoShows = prevFinished.filter((a) => a.status === "no_show").length;
   const prevRate = prevFinished.length ? prevNoShows / prevFinished.length : 0;
 
   // Capacity: slots offered by each doctor across the range.
-  let capacity = 0;
   const daysInRange: string[] = [];
   for (let i = 0; i < days; i++) daysInRange.push(addDays(from, i));
+  let capacity = 0;
   for (const d of doctorsAll) {
     for (const day of daysInRange) {
       capacity += slotsForDay(d.schedule, weekdayOf(day), d.durationMin).length;
@@ -685,8 +935,7 @@ export function getDashboard(days = 7, branchId = "all", doctorId = "all"): Dash
     : 0;
 
   const reminded = scoped.filter((a) => a.remindersSent > 0);
-  const confirmedCount = reminded.filter((a) => a.confirmed).length;
-  const confirmRate = reminded.length ? confirmedCount / reminded.length : 0;
+  const confirmRate = reminded.length ? reminded.filter((a) => a.confirmed).length / reminded.length : 0;
 
   const kpis: Kpis = {
     noShowRate,
@@ -701,7 +950,7 @@ export function getDashboard(days = 7, branchId = "all", doctorId = "all"): Dash
   // Trend over the range.
   const trendMap = new Map<string, { noShow: number; finished: number }>();
   for (const a of finished) {
-    const day = a.start.split(" ")[0];
+    const day = a.start.slice(0, 10);
     const entry = trendMap.get(day) ?? { noShow: 0, finished: 0 };
     if (a.status === "no_show") entry.noShow += 1;
     entry.finished += 1;
@@ -709,29 +958,19 @@ export function getDashboard(days = 7, branchId = "all", doctorId = "all"): Dash
   }
   const trend: TrendPoint[] = daysInRange.map((day) => {
     const entry = trendMap.get(day);
-    const weekday = weekdayOf(day);
-    const dayNames = ["الأحد", "الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت"];
     return {
       date: day,
-      label: dayNames[weekday],
+      label: DAY_NAMES[weekdayOf(day)],
       rate: entry && entry.finished ? entry.noShow / entry.finished : 0,
       count: entry?.finished ?? 0,
     };
   });
 
-  // Heatmap over the last 30 days (ignore period filter for stability).
-  const heatFrom = addDays(today, -29);
-  const heatAppts = all<Row>(
-    db,
-    `${APPT_SELECT} WHERE a.start_time >= ? AND a.status IN ('completed','no_show')${branchClause}`,
-    `${heatFrom} 00:00`,
-    ...(branchFilter ? [branchFilter] : [])
-  ).map(mapAppointment);
-  const heatScoped = doctorFilter ? heatAppts.filter((a) => a.doctorId === doctorFilter) : heatAppts;
+  // Day x hour heatmap.
   const heatMap = new Map<string, HeatCell>();
   for (const a of heatScoped) {
-    const hour = Number(a.start.split(" ")[1].split(":")[0]);
-    const day = weekdayOf(a.start.split(" ")[0]);
+    const hour = Number(a.start.slice(11, 13));
+    const day = weekdayOf(a.start.slice(0, 10));
     const key = `${day}-${hour}`;
     const cell = heatMap.get(key) ?? { day, hour, rate: 0, count: 0 };
     cell.count += 1;
@@ -744,9 +983,7 @@ export function getDashboard(days = 7, branchId = "all", doctorId = "all"): Dash
   const utilizationByDoctor: DoctorUtil[] = doctorsAll.map((d) => {
     const appts = scoped.filter((a) => a.doctorId === d.id && a.status !== "cancelled");
     let cap = 0;
-    for (const day of daysInRange) {
-      cap += slotsForDay(d.schedule, weekdayOf(day), d.durationMin).length;
-    }
+    for (const day of daysInRange) cap += slotsForDay(d.schedule, weekdayOf(day), d.durationMin).length;
     return {
       doctorId: d.id,
       name: d.name,
@@ -758,19 +995,7 @@ export function getDashboard(days = 7, branchId = "all", doctorId = "all"): Dash
     };
   });
 
-  // Insights from the last 30 days.
-  const insightsFrom = addDays(today, -29);
-  const insightAppts = all<Row>(
-    db,
-    `${APPT_SELECT} WHERE a.start_time >= ? AND a.start_time < ?${branchClause}`,
-    `${insightsFrom} 00:00`,
-    `${to} 00:00`,
-    ...(branchFilter ? [branchFilter] : [])
-  ).map(mapAppointment);
-  const insightScoped = doctorFilter ? insightAppts.filter((a) => a.doctorId === doctorFilter) : insightAppts;
-  const insights = buildInsights(insightScoped);
-
-  return { kpis, trend, heat, doctors: utilizationByDoctor, insights };
+  return { kpis, trend, heat, doctors: utilizationByDoctor, insights: buildInsights(insightScoped) };
 }
 
 function buildInsights(appts: Appointment[]): Insight[] {
@@ -780,7 +1005,7 @@ function buildInsights(appts: Appointment[]): Insight[] {
   // 1. Worst hour of day.
   const byHour = new Map<number, { noShow: number; total: number }>();
   for (const a of finished) {
-    const hour = Number(a.start.split(" ")[1].split(":")[0]);
+    const hour = Number(a.start.slice(11, 13));
     const e = byHour.get(hour) ?? { noShow: 0, total: 0 };
     e.total += 1;
     if (a.status === "no_show") e.noShow += 1;
@@ -853,31 +1078,27 @@ function buildInsights(appts: Appointment[]): Insight[] {
   return insights.slice(0, 3);
 }
 
-export function getTodayStats(): {
+export async function getTodayStats(): Promise<{
   total: number;
   arrived: number;
   noShow: number;
   remaining: number;
   completed: number;
-} {
-  const today = todayStr();
-  const appts = listAppointments({ date: today });
+}> {
+  const appts = await listAppointments({ date: todayStr() });
   return {
     total: appts.filter((a) => a.status !== "cancelled").length,
     arrived: appts.filter((a) => a.status === "arrived" || a.status === "in_consultation").length,
     noShow: appts.filter((a) => a.status === "no_show").length,
-    remaining: appts.filter(
-      (a) => a.status === "booked" || a.status === "confirmed"
-    ).length,
+    remaining: appts.filter((a) => a.status === "booked" || a.status === "confirmed").length,
     completed: appts.filter((a) => a.status === "completed").length,
   };
 }
 
-export function getAppointmentsForRiskDay(date?: string): Appointment[] {
+export async function getAppointmentsForRiskDay(date?: string): Promise<Appointment[]> {
   const target = date ?? addDays(todayStr(), 1);
-  return listAppointments({ date: target, statuses: ["booked", "confirmed"] }).sort(
-    (a, b) => b.riskScore - a.riskScore
-  );
+  const list = await listAppointments({ date: target, statuses: ["booked", "confirmed"] });
+  return list.sort((a, b) => b.riskScore - a.riskScore);
 }
 
 export { suggestedAction, bandFor, MODEL_VERSION, maskPhone };

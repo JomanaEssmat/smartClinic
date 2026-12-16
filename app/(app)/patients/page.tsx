@@ -1,8 +1,8 @@
 import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Search, Users, ShieldAlert, CalendarClock, ChevronLeft } from "lucide-react";
-import { getCurrentUser } from "@/lib/auth";
-import { listAppointments, listPatients } from "@/lib/queries";
+import { can, getCurrentUser } from "@/lib/auth";
+import { listPatients } from "@/lib/queries";
 import { Avatar } from "@/components/ui/avatar";
 import { RiskBadge } from "@/components/ui/risk-badge";
 import { EmptyState } from "@/components/ui/misc";
@@ -22,13 +22,10 @@ export default async function PatientsPage({
 
   const sp = await searchParams;
   const q = (sp.q ?? "").trim();
-  const doctorPatientIds =
-    user.role === "doctor" && user.doctorId
-      ? new Set(listAppointments({ doctorId: user.doctorId }).map((a) => a.patientId))
-      : null;
-  const patients = listPatients(q).filter(
-    (p) => !doctorPatientIds || doctorPatientIds.has(p.id)
-  );
+  // Doctors only see their own patients.
+  const patients = await listPatients(q, {
+    doctorId: user.role === "doctor" ? user.doctorId ?? "__none__" : null,
+  });
   const highRisk = patients.filter((p) => p.riskBand === "high").length;
   const withUpcoming = patients.filter((p) => p.upcomingCount > 0).length;
   const noConsent = patients.filter((p) => !p.consentContact).length;
@@ -42,7 +39,7 @@ export default async function PatientsPage({
             بحث سريع بالاسم أو الموبايل أو رقم الملف، مع سجل الحضور والموافقات.
           </p>
         </div>
-        <CreatePatientTrigger />
+        {can(user.role, "book") && <CreatePatientTrigger />}
       </header>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">

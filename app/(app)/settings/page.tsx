@@ -2,16 +2,13 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { Users, MessageSquareText, Gauge, ScrollText, ShieldCheck, Database } from "lucide-react";
 import { getCurrentUser, can } from "@/lib/auth";
-import { getDb, getSetting } from "@/lib/db";
-import { listAudit, listDoctors } from "@/lib/queries";
-import { DEFAULT_THRESHOLDS } from "@/lib/ml";
+import { countAudit, getSetting, getThresholds, listAudit, listDoctors, listUsers } from "@/lib/queries";
 import { Avatar } from "@/components/ui/avatar";
 import { UserRoleSelect } from "@/components/app/user-role-select";
 import { TemplatesForm, ThresholdsForm } from "@/components/app/settings-forms";
 import { ROLE_LABEL, relativeTimeAr } from "@/lib/format";
 import { displayDateAr, todayStr } from "@/lib/time";
 import { cn } from "@/lib/utils";
-import type { Role } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -35,16 +32,14 @@ export default async function SettingsPage({
   const tab = TABS.some((t) => t.id === sp.tab) ? sp.tab! : "users";
   const q = (sp.q ?? "").trim();
 
-  const db = getDb();
-  const users = [
-    ...listUsers(),
-  ];
-  const doctors = listDoctors();
-  const thresholds = getSetting(db, "thresholds", DEFAULT_THRESHOLDS);
-  const templates = getSetting<Record<string, string>>(db, "templates", {});
-  const audit = listAudit(60).filter(
-    (a) => !q || a.action.includes(q) || a.details.includes(q) || a.actorName.includes(q)
-  );
+  const [users, doctors, thresholds, templates, audit, auditCount] = await Promise.all([
+    listUsers(),
+    listDoctors(),
+    getThresholds(),
+    getSetting<Record<string, string>>("templates", {}),
+    listAudit(60, q),
+    countAudit(),
+  ]);
 
   function tabHref(id: string) {
     return `/settings?tab=${id}`;
@@ -106,7 +101,7 @@ export default async function SettingsPage({
                     <tr key={u.id} className="hover:bg-slate-50/60">
                       <td className="px-4 py-2.5">
                         <div className="flex items-center gap-2">
-                          <Avatar name={u.name} color={u.color} size="sm" />
+                          <Avatar name={u.name} color={u.avatarColor} size="sm" />
                           <span className="text-xs font-semibold text-ink">{u.name}</span>
                         </div>
                       </td>
@@ -114,12 +109,16 @@ export default async function SettingsPage({
                         {u.email}
                       </td>
                       <td className="px-4 py-2.5 text-[11px] text-ink-muted">
-                        {u.doctor_id
-                          ? doctors.find((d) => d.id === u.doctor_id)?.name ?? "—"
+                        {u.doctorId
+                          ? doctors.find((d) => d.id === u.doctorId)?.name ?? "—"
                           : "—"}
                       </td>
                       <td className="px-4 py-2.5">
-                        <UserRoleSelect userId={u.id} role={u.role} disabled={u.id === user.id} />
+                        <UserRoleSelect
+                          userId={u.id}
+                          role={u.role}
+                          disabled={u.id === user.id || user.role !== "admin"}
+                        />
                       </td>
                     </tr>
                   ))}
@@ -203,7 +202,7 @@ export default async function SettingsPage({
           icon={<ScrollText className="h-4 w-4" />}
           label="آخر تدقيق"
           value={displayDateAr(todayStr(), { day: "numeric", month: "short" })}
-          sub={`${listAudit(100).length} سجلًا متاحًا`}
+          sub={`${auditCount} سجلًا متاحًا`}
         />
       </div>
     </div>
@@ -231,21 +230,4 @@ function InfoTile({
       <p className="mt-0.5 text-[9px] leading-relaxed text-ink-muted">{sub}</p>
     </div>
   );
-}
-
-function listUsers() {
-  const db = getDb();
-  const rows = db
-    .prepare(
-      "SELECT id, name, email, role, doctor_id, avatar_color FROM users ORDER BY id"
-    )
-    .all() as {
-    id: string;
-    name: string;
-    email: string;
-    role: Role;
-    doctor_id: string | null;
-    avatar_color: string;
-  }[];
-  return rows.map((r) => ({ ...r, color: r.avatar_color }));
 }

@@ -80,10 +80,24 @@ export function dateOf(stamp: string): string {
   return stamp.split(" ")[0] ?? "";
 }
 
+/**
+ * Adds minutes to a wall-clock stamp ("YYYY-MM-DD HH:MM"). Computed in UTC so the
+ * result does not depend on the server's time zone or its DST changes.
+ */
 export function addMinutes(stamp: string, minutes: number): string {
-  const dt = parseStamp(stamp);
-  dt.setMinutes(dt.getMinutes() + minutes);
-  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+  const [d, t] = stamp.split(" ");
+  const [y, m, dd] = d.split("-").map(Number);
+  const [h, mi] = (t ?? "00:00").split(":").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, dd, h, mi + minutes));
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}`;
+}
+
+/** True when the string is a real calendar date in "YYYY-MM-DD" form. */
+export function isValidDate(dateStr: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 }
 
 export function slotsForDay(

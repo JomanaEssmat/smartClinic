@@ -125,7 +125,9 @@ export function PatientProfile({
               )}
             </div>
             <p className="mt-1 text-xs text-ink-muted">
-              ملف {patient.id} · {patient.gender === "female" ? "أنثى" : "ذكر"} · مواليد {patient.birthYear}
+              ملف {patient.id.length > 12 ? patient.id.slice(0, 8) : patient.id}
+              {patient.gender && <> · {patient.gender === "female" ? "أنثى" : "ذكر"}</>}
+              {patient.birthYear && <> · مواليد {patient.birthYear}</>}
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-ink-soft">
               <span className="inline-flex items-center gap-1.5" dir="ltr">

@@ -1,30 +1,31 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, can } from "@/lib/auth";
-import { getDb, run } from "@/lib/db";
-import { logAction } from "@/lib/queries";
+import { logAction, updatePatientConsent } from "@/lib/queries";
+import { jsonError, parseBody } from "@/lib/http";
+import { consentSchema } from "@/lib/validation";
 
+/** PATCH { field: "consent_contact" | "consent_analysis", value: boolean } */
 export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const user = await getCurrentUser();
-  if (!user) return NextResponse.json({ ok: false }, { status: 401 });
+  if (!user) return jsonError("غير مسجل الدخول", 401);
+  if (!can(user.role, "settings") && user.role !== "reception") return jsonError("غير مصرح", 403);
+
   const { id } = await params;
-  const body = await req.json().catch(() => null);
+  const parsed = await parseBody(req, consentSchema);
+  if (!parsed.ok) return parsed.response;
+  const { field, value } = parsed.data;
 
-  if (body?.field === "consent_contact" || body?.field === "consent_analysis") {
-    if (!can(user.role, "settings") && user.role !== "reception") {
-      return NextResponse.json({ ok: false, error: "غير مصرح" }, { status: 403 });
-    }
-    run(getDb(), `UPDATE patients SET ${body.field} = ? WHERE id = ?`, body.value ? 1 : 0, id);
-    logAction(
-      user.id,
-      user.name,
-      user.role,
-      "تحديث موافقة",
-      "patient",
-      id,
-      `${body.field === "consent_contact" ? "موافقة التواصل" : "موافقة التحليل"}: ${body.value ? "مفعّلة" : "ملغاة"}`
-    );
-    return NextResponse.json({ ok: true });
-  }
+  const found = await updatePatientConsent(id, field, value);
+  if (!found) return jsonError("المريض غير موجود", 404);
 
-  return NextResponse.json({ ok: false, error: "تعديل غير مدعوم" }, { status: 400 });
+  await logAction(
+    user.id,
+    user.name,
+    user.role,
+    "تحديث موافقة",
+    "patient",
+    id,
+    `${field === "consent_contact" ? "موافقة التواصل" : "موافقة التحليل"}: ${value ? "مفعّلة" : "ملغاة"}`
+  );
+  return NextResponse.json({ ok: true });
 }

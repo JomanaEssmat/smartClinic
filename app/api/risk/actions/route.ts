@@ -1,35 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getCurrentUser, can } from "@/lib/auth";
 import { logAction, recordRiskAction } from "@/lib/queries";
+import { jsonError, parseBody } from "@/lib/http";
+import { riskActionSchema } from "@/lib/validation";
 
-const ACTION_LABEL: Record<string, string> = {
+const ACTION_LABEL = {
   call: "مكالمة تأكيد",
   remind: "إرسال تذكير",
   waitlist: "إضافة لقائمة الانتظار",
   confirm: "تأكيد الموعد",
-};
+} as const;
 
 export async function POST(req: NextRequest) {
   const user = await getCurrentUser();
-  if (!user || !can(user.role, "risk")) {
-    return NextResponse.json({ ok: false, error: "غير مصرح لك بهذا الإجراء" }, { status: 403 });
-  }
-  const body = await req.json().catch(() => null);
-  const appointmentId = String(body?.appointmentId ?? "");
-  const action = String(body?.action ?? "");
-  if (!appointmentId || !ACTION_LABEL[action]) {
-    return NextResponse.json({ ok: false, error: "إجراء غير صالح" }, { status: 400 });
-  }
+  if (!user || !can(user.role, "risk")) return jsonError("غير مصرح لك بهذا الإجراء", 403);
 
-  const result = recordRiskAction(
-    appointmentId,
-    action as "call" | "remind" | "waitlist" | "confirm"
-  );
-  if (!result.ok) {
-    return NextResponse.json({ ok: false, error: result.error }, { status: 409 });
-  }
+  const parsed = await parseBody(req, riskActionSchema);
+  if (!parsed.ok) return parsed.response;
+  const { appointmentId, action } = parsed.data;
 
-  logAction(
+  const result = await recordRiskAction(appointmentId, action);
+  if (!result.ok) return jsonError(result.error, result.status);
+
+  await logAction(
     user.id,
     user.name,
     user.role,
@@ -38,6 +31,5 @@ export async function POST(req: NextRequest) {
     appointmentId,
     `تم تنفيذ «${ACTION_LABEL[action]}» من مركز المخاطر`
   );
-
   return NextResponse.json({ ok: true });
 }

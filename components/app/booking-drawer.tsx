@@ -18,6 +18,7 @@ import {
 import { Drawer } from "@/components/ui/drawer";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/components/ui/toast";
 import { RiskBadge } from "@/components/ui/risk-badge";
 import { Avatar } from "@/components/ui/avatar";
@@ -74,6 +75,7 @@ export function BookingDrawer({
   const [newMode, setNewMode] = React.useState(false);
   const [newName, setNewName] = React.useState("");
   const [newPhone, setNewPhone] = React.useState("");
+  const [newConsent, setNewConsent] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
 
   // schedule
@@ -102,6 +104,7 @@ export function BookingDrawer({
     setNewMode(false);
     setNewName("");
     setNewPhone("");
+    setNewConsent(false);
     setDate(todayStr());
     setTime("");
     setVisitType("followup");
@@ -197,7 +200,12 @@ export function BookingDrawer({
       const res = await fetch("/api/patients", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: newName.trim(), phone: newPhone.trim(), channelPref: channel }),
+        body: JSON.stringify({
+          name: newName.trim(),
+          phone: newPhone.trim(),
+          channelPref: channel,
+          consentContact: newConsent,
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -433,6 +441,10 @@ export function BookingDrawer({
                     onChange={(e) => setNewPhone(e.target.value)}
                     placeholder="01xxxxxxxxx"
                   />
+                  <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-slate-50/60 px-3 py-2">
+                    <p className="text-xs text-ink">وافق المريض على التواصل للتذكير</p>
+                    <Switch checked={newConsent} onChange={setNewConsent} label="وافق المريض على التواصل" />
+                  </div>
                   <Button onClick={createPatient} loading={creating} className="w-full">
                     <UserPlus className="h-4 w-4" />
                     حفظ المريض ومتابعة الحجز

@@ -2,8 +2,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { ShieldAlert, Siren, AlertTriangle, ShieldCheck, PhoneCall, ArrowLeft } from "lucide-react";
 import { getCurrentUser, can } from "@/lib/auth";
-import { getDb, one } from "@/lib/db";
-import { listDoctors, listUpcomingRisk } from "@/lib/queries";
+import { countRemindersOn, listDoctors, listUpcomingRisk } from "@/lib/queries";
 import { addDays, displayDateAr, displayTimeAr, todayStr } from "@/lib/time";
 import { primaryFactor, suggestedAction } from "@/lib/ml";
 import { Avatar } from "@/components/ui/avatar";
@@ -29,11 +28,15 @@ export default async function RiskPage({
   const doctorId = sp.doctor && sp.doctor !== "all" ? sp.doctor : "all";
   const range = sp.range === "tomorrow" ? "tomorrow" : sp.range === "all" ? "all" : "today";
 
-  const doctors = listDoctors();
   const today = todayStr();
   const tomorrow = addDays(today, 1);
+  const [doctors, upcoming, remindersToday] = await Promise.all([
+    listDoctors(),
+    listUpcomingRisk(200),
+    countRemindersOn(today),
+  ]);
 
-  let items = listUpcomingRisk(200);
+  let items = upcoming;
   if (range === "today") items = items.filter((a) => a.start.startsWith(today));
   if (range === "tomorrow") items = items.filter((a) => a.start.startsWith(tomorrow));
   if (doctorId !== "all") items = items.filter((a) => a.doctorId === doctorId);
@@ -43,11 +46,7 @@ export default async function RiskPage({
   const medium = items.filter((a) => a.riskBand === "medium").length;
   const low = items.filter((a) => a.riskBand === "low").length;
 
-  const actionsToday = one<{ c: number }>(
-    getDb(),
-    "SELECT COUNT(*) AS c FROM reminders WHERE created_at LIKE ?",
-    `${today}%`
-  );
+  const actionsToday = { c: remindersToday };
 
   function href(next: Partial<Record<string, string>>) {
     const params = new URLSearchParams();

@@ -1,23 +1,22 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getCurrentUser } from "@/lib/auth";
-import { createPatient, listAppointments, listPatients, logAction } from "@/lib/queries";
-import type { Channel } from "@/lib/types";
+import { getCurrentUser, can } from "@/lib/auth";
+import { createPatient, listPatients, logAction } from "@/lib/queries";
+import { jsonError, parseBody, parseQuery } from "@/lib/http";
+import { patientCreateSchema, patientSearchSchema } from "@/lib/validation";
 
 export async function GET(req: NextRequest) {
   const user = await getCurrentUser();
-  if (!user) return NextResponse.json({ ok: false }, { status: 401 });
-  const q = req.nextUrl.searchParams.get("q") ?? "";
-  const doctorPatientIds =
-    user.role === "doctor" && user.doctorId
-      ? new Set(listAppointments({ doctorId: user.doctorId }).map((a) => a.patientId))
-      : null;
-  const patients = listPatients(q)
-    .filter((p) => !doctorPatientIds || doctorPatientIds.has(p.id))
-    .slice(0, 8)
-    .map((p) => ({
+  if (!user) return jsonError("غير مسجل الدخول", 401);
+  const parsed = parseQuery(req.nextUrl.searchParams, patientSearchSchema);
+  if (!parsed.ok) return parsed.response;
+
+  // Doctors only see their own patients.
+  const doctorId = user.role === "doctor" ? user.doctorId ?? "__none__" : null;
+  const patients = (await listPatients(parsed.data.q, { doctorId, limit: 8 })).map((p) => ({
     id: p.id,
     name: p.name,
     phone: p.phone,
+    channelPref: p.channelPref,
     noShowRate: p.noShowRate,
     upcomingCount: p.upcomingCount,
     riskBand: p.riskBand,
@@ -27,28 +26,12 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const user = await getCurrentUser();
-  if (!user) return NextResponse.json({ ok: false }, { status: 401 });
-  const body = await req.json().catch(() => null);
-  if (!body?.name || !body?.phone) {
-    return NextResponse.json({ ok: false, error: "الاسم والهاتف مطلوبان" }, { status: 400 });
-  }
-  const patient = createPatient({
-    name: String(body.name),
-    phone: String(body.phone),
-    nationalId: body.nationalId ? String(body.nationalId) : "",
-    birthYear: body.birthYear ? Number(body.birthYear) : 1990,
-    gender: body.gender === "female" ? "female" : "male",
-    channelPref: (body.channelPref as Channel) || "whatsapp",
-    notes: body.notes ? String(body.notes) : "",
-  });
-  logAction(
-    user.id,
-    user.name,
-    user.role,
-    "تسجيل مريض",
-    "patient",
-    patient.id,
-    `إضافة مريض جديد: ${patient.name}`
-  );
+  if (!user || !can(user.role, "book")) return jsonError("غير مصرح لك بتسجيل مرضى", 403);
+
+  const parsed = await parseBody(req, patientCreateSchema);
+  if (!parsed.ok) return parsed.response;
+
+  const patient = await createPatient(parsed.data);
+  await logAction(user.id, user.name, user.role, "تسجيل مريض", "patient", patient.id, `إضافة مريض جديد: ${patient.name}`);
   return NextResponse.json({ ok: true, patient });
 }

@@ -10,10 +10,13 @@ export default async function AppLayout({ children }: { children: React.ReactNod
   const user = await getCurrentUser();
   if (!user) redirect("/login");
 
-  const highRisk = listAppointments({
-    date: todayStr(),
-    statuses: ["booked", "confirmed"],
-  })
+  const highRisk = (
+    await listAppointments({
+      date: todayStr(),
+      statuses: ["booked", "confirmed"],
+      doctorId: user.role === "doctor" ? user.doctorId ?? "__none__" : undefined,
+    })
+  )
     .filter((a) => a.riskBand === "high")
     .sort((a, b) => b.riskScore - a.riskScore);
   const alertCount = highRisk.length;

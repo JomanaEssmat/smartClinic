@@ -11,6 +11,7 @@ import { getCurrentUser } from "@/lib/auth";
 import { listAppointments, listDoctors } from "@/lib/queries";
 import {
   addDays,
+  isValidDate,
   displayDateAr,
   displayTimeAr,
   slotsForDay,
@@ -38,15 +39,18 @@ export default async function AppointmentsPage({
   const sp = await searchParams;
   const view = sp.view === "week" ? "week" : "day";
   const date =
-    sp.date && /^\d{4}-\d{2}-\d{2}$/.test(sp.date) ? sp.date : todayStr();
-  const doctors = listDoctors().filter(
+    sp.date && isValidDate(sp.date) ? sp.date : todayStr();
+  const doctors = (await listDoctors()).filter(
     (d) => user.role !== "doctor" || d.id === user.doctorId
   );
 
-  const appointments = listAppointments({
-    from: `${addDays(date, -7)} 00:00`,
-    to: `${addDays(date, 7)} 23:59`,
-  }).filter((a) => user.role !== "doctor" || a.doctorId === user.doctorId);
+  const appointments = (
+    await listAppointments({
+      from: `${addDays(date, -7)} 00:00`,
+      to: `${addDays(date, 7)} 23:59`,
+      doctorId: user.role === "doctor" ? user.doctorId ?? "__none__" : undefined,
+    })
+  ).filter((a) => user.role !== "doctor" || a.doctorId === user.doctorId);
 
   const isToday = date === todayStr();
   const dayAppointments = appointments.filter((a) => a.start.startsWith(date));

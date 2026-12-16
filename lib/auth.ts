@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
-import { getDb, one } from "./db";
+import { getUserById } from "./queries";
 import type { Role, User } from "./types";
 
 const SECRET = process.env.SESSION_SECRET || "smartclinic-demo-secret-change-me";
@@ -27,31 +27,11 @@ export function verifyToken(token: string | undefined | null): string | null {
   }
 }
 
-interface UserRow {
-  id: string;
-  name: string;
-  email: string;
-  role: Role;
-  doctor_id: string | null;
-  branch_id: string;
-  avatar_color: string;
-}
-
 export async function getCurrentUser(): Promise<User | null> {
   const token = (await cookies()).get(COOKIE)?.value;
   const userId = verifyToken(token);
   if (!userId) return null;
-  const row = one<UserRow>(getDb(), "SELECT * FROM users WHERE id = ?", userId);
-  if (!row) return null;
-  return {
-    id: row.id,
-    name: row.name,
-    email: row.email,
-    role: row.role,
-    doctorId: row.doctor_id,
-    branchId: row.branch_id,
-    avatarColor: row.avatar_color,
-  };
+  return getUserById(userId);
 }
 
 export async function setSessionCookie(userId: string): Promise<void> {

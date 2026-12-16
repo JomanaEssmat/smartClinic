@@ -1,20 +1,32 @@
-import type { DatabaseSync } from "node:sqlite";
+/**
+ * Synthetic demo data. Every patient, doctor and appointment here is generated.
+ *
+ * - seedDatabase(): wipes every table and loads a full demo (npm run db:seed).
+ * - seedIfEmpty(): loads the demo only into an empty database (local PGlite).
+ * - refreshDemoIfStale(): DEMO_MODE only. Regenerates the appointments once per
+ *   clinic day so the public demo always shows a realistic "today".
+ *
+ * This module receives its database connection as a parameter and never
+ * imports ./db, so the connection module can load it without a cycle.
+ */
+import { eq, sql, type SQL } from "drizzle-orm";
+import type { Conn, Database } from "./db";
 import {
-  addDays,
-  addMinutes,
-  diffDays,
-  nowStamp,
-  slotsForDay,
-  todayStr,
-  weekdayOf,
-} from "./time";
-import { scoreNoShow, MODEL_VERSION } from "./ml";
+  appointments,
+  auditLogs,
+  branches,
+  doctors as doctorsTable,
+  patients as patientsTable,
+  reminders,
+  settings,
+  users,
+  waitlist,
+} from "./db/schema";
+import { addDays, addMinutes, diffDays, nowStamp, slotsForDay, todayStr, weekdayOf } from "./time";
+import { scoreNoShow, MODEL_VERSION, DEFAULT_THRESHOLDS } from "./ml";
 import { hashPassword } from "./password";
-import { all, getSetting, one, run, setSetting } from "./db";
-import type { AppointmentStatus, Channel, RiskBand, VisitType } from "./types";
-
-type DB = DatabaseSync;
-type Row = Record<string, unknown>;
+import { ACTIVE_STATUSES } from "./rules";
+import type { AppointmentStatus, Channel, Role, VisitType, WeeklySchedule } from "./types";
 
 interface PatientSeed {
   name: string;
@@ -188,89 +200,137 @@ function weighted(rand: () => number, options: [string, number][]): string {
   return options[options.length - 1][0];
 }
 
-export function seedIfEmpty(db: DB): void {
-  const count = one<{ c: number }>(db, "SELECT COUNT(*) AS c FROM users");
-  if (!count || count.c === 0) seedStatic(db);
+const USERS: { id: string; name: string; email: string; role: Role; doctor: string | null; branch: string; color: string }[] = [
+  { id: "u1", name: "أدهم سليم", email: "admin@smartclinic.ai", role: "admin", doctor: null, branch: "b1", color: "#0F766E" },
+  { id: "u2", name: "هالة عبد العزيز", email: "manager@smartclinic.ai", role: "manager", doctor: null, branch: "b1", color: "#1D4ED8" },
+  { id: "u3", name: "منى تامر", email: "reception@smartclinic.ai", role: "reception", doctor: null, branch: "b1", color: "#B45309" },
+  { id: "u4", name: "د. خالد عبد الرحمن", email: "doctor@smartclinic.ai", role: "doctor", doctor: "d1", branch: "b1", color: "#0F766E" },
+];
 
-  const today = todayStr();
-  const seededDay = getSetting<string>(db, "seeded_day", "");
-  if (seededDay !== today) {
-    db.exec("DELETE FROM appointments; DELETE FROM waitlist; DELETE FROM reminders;");
-    generateAppointments(db, today);
-    setSetting(db, "seeded_day", today);
-  }
+/** Arbitrary key for the advisory lock that serialises demo regeneration. */
+const DEMO_LOCK_KEY = 7461001;
+
+/** Clinic-local "YYYY-MM-DD HH:MM" -> timestamptz. */
+const cairo = (stamp: string) => sql`(${stamp}::timestamp AT TIME ZONE 'Africa/Cairo')`;
+
+async function putSetting(db: Conn, key: string, value: unknown): Promise<void> {
+  await db.insert(settings).values({ key, value }).onConflictDoUpdate({ target: settings.key, set: { value } });
 }
 
-function seedStatic(db: DB): void {
+async function insertInChunks<T>(rows: T[], size: number, insert: (chunk: T[]) => Promise<unknown>): Promise<void> {
+  for (let i = 0; i < rows.length; i += size) await insert(rows.slice(i, i + size));
+}
+
+// ---------------- Entry points ----------------
+
+/** Wipes every table and loads a complete demo dataset, in one transaction. */
+export async function seedDatabase(db: Database, today = todayStr()): Promise<void> {
+  await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`TRUNCATE reminders, waitlist, appointments, audit_logs, patients, users, doctors, branches, settings`
+    );
+    await seedStatic(tx);
+    await generateAppointments(tx, today);
+    await putSetting(tx, "seeded_day", today);
+  });
+}
+
+/** Loads the demo into an empty database. Returns false (and changes nothing) if any user exists. */
+export async function seedIfEmpty(db: Database): Promise<boolean> {
+  const [row] = await db.select({ c: sql<number>`count(*)::int` }).from(users);
+  if (Number(row?.c ?? 0) > 0) return false;
+  await seedDatabase(db);
+  return true;
+}
+
+/** DEMO_MODE only: regenerate the synthetic appointments if they were made on another day. */
+export async function refreshDemoIfStale(db: Database, today = todayStr()): Promise<void> {
+  await db.transaction(async (tx) => {
+    // Several server instances can wake up at once: the lock lets only one regenerate.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(${DEMO_LOCK_KEY})`);
+    const [count] = await tx.select({ c: sql<number>`count(*)::int` }).from(users);
+    if (Number(count?.c ?? 0) === 0) await seedStatic(tx);
+    const [day] = await tx.select({ value: settings.value }).from(settings).where(eq(settings.key, "seeded_day"));
+    if (day?.value === today) return;
+    await tx.delete(reminders);
+    await tx.delete(waitlist);
+    await tx.delete(appointments);
+    await generateAppointments(tx, today);
+    await putSetting(tx, "seeded_day", today);
+  });
+}
+
+// ---------------- Static data ----------------
+
+async function seedStatic(db: Conn): Promise<void> {
   const now = nowStamp();
 
-  run(db, "INSERT INTO branches (id, name, address, phone) VALUES (?, ?, ?, ?)",
-    "b1", "فرع المعادي", "9 شارع النصر، المعادي الجديدة، القاهرة", "0227543210");
-  run(db, "INSERT INTO branches (id, name, address, phone) VALUES (?, ?, ?, ?)",
-    "b2", "فرع مدينة نصر", "12 عباس العقاد، مدينة نصر، القاهرة", "0226321987");
+  await db.insert(branches).values([
+    { id: "b1", name: "فرع المعادي", address: "9 شارع النصر، المعادي الجديدة، القاهرة", phone: "0227543210" },
+    { id: "b2", name: "فرع مدينة نصر", address: "12 عباس العقاد، مدينة نصر، القاهرة", phone: "0226321987" },
+  ]);
 
-  const users = [
-    { id: "u1", name: "أدهم سليم", email: "admin@smartclinic.ai", role: "admin", doctor: null, branch: "b1", color: "#0F766E" },
-    { id: "u2", name: "هالة عبد العزيز", email: "manager@smartclinic.ai", role: "manager", doctor: null, branch: "b1", color: "#1D4ED8" },
-    { id: "u3", name: "منى تامر", email: "reception@smartclinic.ai", role: "reception", doctor: null, branch: "b1", color: "#B45309" },
-    { id: "u4", name: "د. خالد عبد الرحمن", email: "doctor@smartclinic.ai", role: "doctor", doctor: "d1", branch: "b1", color: "#0F766E" },
-  ];
+  await db.insert(doctorsTable).values(
+    DOCTORS.map((d) => ({
+      id: d.id,
+      name: d.name,
+      specialty: d.specialty,
+      room: d.room,
+      branchId: d.branch,
+      durationMin: d.duration,
+      color: d.color,
+      maxPerDay: d.maxPerDay,
+      schedule: d.schedule as WeeklySchedule,
+    }))
+  );
+
   const hash = hashPassword("demo1234");
-  const insertUser = db.prepare(
-    "INSERT INTO users (id, name, email, password_hash, role, doctor_id, branch_id, avatar_color) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
-  );
-  for (const u of users) {
-    insertUser.run(u.id, u.name, u.email, hash, u.role, u.doctor, u.branch, u.color);
-  }
-
-  const insertDoctor = db.prepare(
-    "INSERT INTO doctors (id, name, specialty, room, branch_id, duration_min, color, max_per_day, schedule) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  );
-  for (const d of DOCTORS) {
-    insertDoctor.run(d.id, d.name, d.specialty, d.room, d.branch, d.duration, d.color, d.maxPerDay, JSON.stringify(d.schedule));
-  }
-
-  const insertPatient = db.prepare(
-    `INSERT INTO patients (id, name, phone, national_id, birth_year, gender, channel_pref, consent_contact, consent_analysis, notes, no_show_rate, total_visits, last_visit, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, NULL, ?)`
+  await db.insert(users).values(
+    USERS.map((u) => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      passwordHash: hash,
+      role: u.role,
+      doctorId: u.doctor,
+      branchId: u.branch,
+      avatarColor: u.color,
+    }))
   );
 
-  PATIENTS.forEach((p, i) => {
-    const rand = mulberry32(hashSeed(`patient-${i}`));
-    const phone = `01${pick(rand, ["0", "1", "2", "5"])}${String(10000000 + Math.floor(rand() * 89999999)).slice(0, 8)}`;
-    const nationalId = `${String(p.birthYear).slice(2)}${String(101 + Math.floor(rand() * 898)).padStart(3, "0")}${String(1001 + Math.floor(rand() * 8998))}${String(10 + Math.floor(rand() * 89))}`;
-    insertPatient.run(
-      `p${i + 1}`,
-      p.name,
-      phone,
-      nationalId,
-      p.birthYear,
-      p.gender,
-      pick(rand, ["whatsapp", "whatsapp", "whatsapp", "sms", "call"]),
-      rand() > 0.08 ? 1 : 0,
-      rand() > 0.15 ? 1 : 0,
-      rand() > 0.8 ? pick(rand, NOTES_POOL) : "",
-      addDays(todayStr(), -Math.floor(rand() * 400) - 10)
-    );
-  });
+  await db.insert(patientsTable).values(
+    PATIENTS.map((p, i) => {
+      const rand = mulberry32(hashSeed(`patient-${i}`));
+      const phone = `01${pick(rand, ["0", "1", "2", "5"])}${String(10000000 + Math.floor(rand() * 89999999)).slice(0, 8)}`;
+      const nationalId = `${String(p.birthYear).slice(2)}${String(101 + Math.floor(rand() * 898)).padStart(3, "0")}${String(1001 + Math.floor(rand() * 8998))}${String(10 + Math.floor(rand() * 89))}`;
+      return {
+        id: `p${i + 1}`,
+        name: p.name,
+        phone,
+        nationalId,
+        birthYear: p.birthYear,
+        gender: p.gender,
+        channelPref: pick(rand, ["whatsapp", "whatsapp", "whatsapp", "sms", "call"] as Channel[]),
+        consentContact: rand() > 0.08,
+        consentAnalysis: rand() > 0.15,
+        notes: rand() > 0.8 ? pick(rand, NOTES_POOL) : "",
+        createdAt: cairo(`${addDays(todayStr(), -Math.floor(rand() * 400) - 10)} 09:00`),
+      };
+    })
+  );
 
-  const templates = {
+  await putSetting(db, "templates", {
     whatsapp_reminder:
       "مرحباً {patient}، معك عيادة النيل. تذكير بموعدك مع {doctor} يوم {date} الساعة {time} في {branch}. أرسل «تأكيد» لتأكيد الموعد أو «إلغاء» لإلغائه.",
-    sms_reminder:
-      "عيادة النيل: تذكير بموعدك مع {doctor} يوم {date} الساعة {time}. للحجز أو التعديل اتصل 0227543210.",
+    sms_reminder: "عيادة النيل: تذكير بموعدك مع {doctor} يوم {date} الساعة {time}. للحجز أو التعديل اتصل 0227543210.",
     whatsapp_confirm: "تم تأكيد موعدك مع {doctor} يوم {date} الساعة {time}. نتمنى لك دوام الصحة والعافية.",
     whatsapp_reschedule: "تم إعادة جدولة موعدك مع {doctor} إلى يوم {date} الساعة {time}.",
     high_risk_call: "مكالمة تأكيد للموعد يوم {date} الساعة {time} مع {doctor} — أولوية عالية.",
-  };
-  setSetting(db, "templates", templates);
-  setSetting(db, "thresholds", { medium: 40, high: 65 });
-  setSetting(db, "clinic", { name: "عيادة النيل", product: "سمارت كلينيك" });
+  });
+  await putSetting(db, "thresholds", DEFAULT_THRESHOLDS);
+  await putSetting(db, "clinic", { name: "عيادة النيل", product: "سمارت كلينيك" });
 
-  const audit = db.prepare(
-    "INSERT INTO audit_logs (id, actor_id, actor_name, actor_role, action, entity, entity_id, details, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-  );
-  const auditEntries: [string, string, string, string, string][] = [
+  const auditEntries: [string, string, string, string, "u2" | "u3"][] = [
     ["تسجيل دخول", "auth", "u3", "دخول ناجح من جهاز الاستقبال", "u3"],
     ["عرض ملف مريض", "patient", "p3", "عرض بيانات محمد عبد العزيز", "u3"],
     ["تعديل موعد", "appointment", "seed", "إعادة جدولة موعد إلى اليوم التالي", "u3"],
@@ -278,63 +338,55 @@ function seedStatic(db: DB): void {
     ["تسجيل دخول", "auth", "u2", "دخول لوحة المدير", "u2"],
     ["إعداد النظام", "settings", "thresholds", "تحديث عتبة الخطورة المرتفعة إلى 65", "u2"],
   ];
-  auditEntries.forEach(([action, entity, entityId, details, actorId], idx) => {
-    const minsAgo = 18 + idx * 23;
-    audit.run(`lg${idx + 1}`, actorId, actorId === "u2" ? "هالة عبد العزيز" : "منى تامر", actorId === "u2" ? "manager" : "reception", action, entity, entityId, details, addMinutes(now, -minsAgo));
-  });
+  await db.insert(auditLogs).values(
+    auditEntries.map(([action, entity, entityId, details, actorId], idx) => ({
+      actorId,
+      actorName: actorId === "u2" ? "هالة عبد العزيز" : "منى تامر",
+      actorRole: (actorId === "u2" ? "manager" : "reception") as Role,
+      action,
+      entity,
+      entityId,
+      details,
+      createdAt: cairo(addMinutes(now, -(18 + idx * 23))),
+    }))
+  );
 }
 
-function generateAppointments(db: DB, today: string): void {
+// ---------------- Appointments ----------------
+
+type NewAppointment = Omit<typeof appointments.$inferInsert, "createdAt"> & {
+  createdAt: SQL;
+  status: AppointmentStatus;
+  riskScore: number;
+};
+
+async function generateAppointments(db: Conn, today: string): Promise<void> {
   const rand = mulberry32(hashSeed(`appointments-${today}`));
   const now = nowStamp();
   // Demo board: if the clinic day is nearly over, keep today's board populated
-  // by treating 10:00 as "now" for status assignment. This only affects demo data.
-  const statusNow =
-    Number(now.split(" ")[1].split(":")[0]) >= 14 ? `${today} 12:30` : now;
+  // by treating 12:30 as "now" for status assignment. This only affects demo data.
+  const statusNow = Number(now.slice(11, 13)) >= 14 ? `${today} 12:30` : now;
 
-  const patientRows = all<Row>(db, "SELECT * FROM patients");
-  const doctorRows = all<Row>(db, "SELECT * FROM doctors");
+  const doctorRows = await db
+    .select({
+      id: doctorsTable.id,
+      duration: doctorsTable.durationMin,
+      schedule: doctorsTable.schedule,
+      branch: doctorsTable.branchId,
+    })
+    .from(doctorsTable)
+    .orderBy(doctorsTable.id);
+  const patientRows = await db.select({ id: patientsTable.id }).from(patientsTable).orderBy(patientsTable.id);
 
-  type DoctorInfo = {
-    id: string;
-    duration: number;
-    schedule: Record<string, { start: string; end: string }>;
-    branch: string;
-  };
-  const doctors: DoctorInfo[] = doctorRows.map((d) => ({
-    id: d.id as string,
-    duration: d.duration_min as number,
-    schedule: JSON.parse(d.schedule as string),
-    branch: d.branch_id as string,
-  }));
+  type DoctorInfo = (typeof doctorRows)[number];
+  type PatientInfo = { id: string; noShowRate: number; totalVisits: number; lastVisit: string | null };
+  const doctors: DoctorInfo[] = doctorRows;
+  const patients: PatientInfo[] = patientRows.map((p) => ({ id: p.id, noShowRate: 0, totalVisits: 0, lastVisit: null }));
+  if (!doctors.length || !patients.length) return;
 
-  type PatientInfo = {
-    id: string;
-    name: string;
-    phone: string;
-    branch: string;
-    noShowRate: number;
-    totalVisits: number;
-    lastVisit: string | null;
-    upcomingCount: number;
-  };
-  const patients: PatientInfo[] = patientRows.map((p) => ({
-    id: p.id as string,
-    name: p.name as string,
-    phone: p.phone as string,
-    branch: "b1",
-    noShowRate: 0,
-    totalVisits: 0,
-    lastVisit: null,
-    upcomingCount: 0,
-  }));
+  const rows: NewAppointment[] = [];
 
-  const insertAppt = db.prepare(
-    `INSERT INTO appointments (id, patient_id, doctor_id, branch_id, start_time, end_time, status, visit_type, channel, risk_score, risk_band, risk_factors, model_version, lead_days, reschedules, reminders_sent, confirmed, wait_minutes, notes, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  );
-
-  function insertAppointment(
+  function addAppointment(
     id: string,
     patient: PatientInfo,
     doctor: DoctorInfo,
@@ -349,60 +401,55 @@ function generateAppointments(db: DB, today: string): void {
     confirmed: boolean,
     waitMinutes: number | null,
     notes: string,
-    patientRate: number,
-    dayOffsetForScore = 0
+    patientRate: number
   ): void {
-    const startHour = Number(start.split(" ")[1].split(":")[0]);
-    const weekday = weekdayOf(start.split(" ")[0]);
     const result = scoreNoShow(
       {
         leadDays,
-        dayOfWeek: weekday,
-        hour: startHour,
+        dayOfWeek: weekdayOf(start.slice(0, 10)),
+        hour: Number(start.slice(11, 13)),
         visitType,
         channel,
         reschedules,
         priorNoShowRate: patientRate,
         totalVisits: patient.totalVisits,
-        daysSinceLastVisit: patient.lastVisit
-          ? diffDays(patient.lastVisit.split(" ")[0], start.split(" ")[0])
-          : null,
+        daysSinceLastVisit: patient.lastVisit ? diffDays(patient.lastVisit.slice(0, 10), start.slice(0, 10)) : null,
         doctorNoShowRate: DOCTOR_NO_SHOW_RATE[doctor.id] ?? 0.15,
         confirmed,
         remindersSent,
       },
-      { medium: 40, high: 65 }
+      DEFAULT_THRESHOLDS
     );
-    const band: RiskBand = result.band;
-    insertAppt.run(
+    rows.push({
       id,
-      patient.id,
-      doctor.id,
-      doctor.branch,
-      start,
-      end,
+      patientId: patient.id,
+      doctorId: doctor.id,
+      branchId: doctor.branch,
+      startAt: start,
+      endAt: end,
       status,
       visitType,
       channel,
-      result.score,
-      band,
-      JSON.stringify(result.factors),
-      MODEL_VERSION,
+      riskScore: result.score,
+      riskBand: result.band,
+      riskFactors: result.factors,
+      modelVersion: MODEL_VERSION,
       leadDays,
       reschedules,
       remindersSent,
-      confirmed ? 1 : 0,
+      confirmed,
       waitMinutes,
       notes,
-      addMinutes(start, -leadDays * 1440)
-    );
+      createdAt: cairo(addMinutes(start, -leadDays * 1440)),
+    });
   }
 
   // ---------- 1. Past visits: build each patient's attendance history ----------
   patients.forEach((patient, pi) => {
     const prand = mulberry32(hashSeed(`history-${pi}`));
     const totalVisits = Math.floor(prand() * 13) + 4; // 4..16
-    const noShowRate = prand() < 0.45 ? prand() * 0.12 : prand() < 0.8 ? 0.12 + prand() * 0.18 : 0.3 + prand() * 0.2;
+    const noShowRate =
+      prand() < 0.45 ? prand() * 0.12 : prand() < 0.8 ? 0.12 + prand() * 0.18 : 0.3 + prand() * 0.2;
     const noShows = Math.min(totalVisits - 1, Math.round(totalVisits * noShowRate));
     const completed = totalVisits - noShows;
     const cancelled = Math.floor(prand() * 3);
@@ -411,21 +458,17 @@ function generateAppointments(db: DB, today: string): void {
     patient.noShowRate = noShows / totalVisits;
 
     let seq = 0;
-    const usedDays = new Set<string>();
-
     const makeVisit = (status: AppointmentStatus, daysAgo: number) => {
       const date = addDays(today, -daysAgo);
-      const weekday = weekdayOf(date);
       const doctor = pick(prand, doctors);
-      const slots = slotsForDay(doctor.schedule, weekday, doctor.duration);
+      const slots = slotsForDay(doctor.schedule, weekdayOf(date), doctor.duration);
       if (!slots.length) return;
-      const time = pick(prand, slots);
-      const start = `${date} ${time}`;
+      const start = `${date} ${pick(prand, slots)}`;
       const end = addMinutes(start, doctor.duration);
       const confirmed = status !== "cancelled" && prand() < 0.6;
       const visitType: VisitType = prand() < 0.3 ? "first" : "followup";
       const channel = pick(prand, ["whatsapp", "whatsapp", "online", "call", "sms"] as Channel[]);
-      insertAppointment(
+      addAppointment(
         `ap_${pi}_${seq++}`,
         patient,
         doctor,
@@ -440,35 +483,23 @@ function generateAppointments(db: DB, today: string): void {
         confirmed,
         status === "completed" ? Math.floor(prand() * 26) + 3 : null,
         "",
-        patient.noShowRate,
-        -1
+        patient.noShowRate
       );
-      if (status !== "cancelled") {
-        if (!patient.lastVisit || start > patient.lastVisit) patient.lastVisit = start;
-      }
+      if (status !== "cancelled" && (!patient.lastVisit || start > patient.lastVisit)) patient.lastVisit = start;
     };
 
-    for (let i = 0; i < completed; i++) {
-      makeVisit("completed", Math.floor(prand() * 12) + 1);
-    }
-    for (let i = 0; i < noShows; i++) {
-      makeVisit("no_show", Math.floor(prand() * 12) + 1);
-    }
-    for (let i = 0; i < cancelled; i++) {
-      makeVisit("cancelled", Math.floor(prand() * 12) + 1);
-    }
+    for (let i = 0; i < completed; i++) makeVisit("completed", Math.floor(prand() * 12) + 1);
+    for (let i = 0; i < noShows; i++) makeVisit("no_show", Math.floor(prand() * 12) + 1);
+    for (let i = 0; i < cancelled; i++) makeVisit("cancelled", Math.floor(prand() * 12) + 1);
   });
 
-  // Persist attendance stats on the patient record.
-  const updatePatient = db.prepare(
-    "UPDATE patients SET no_show_rate = ?, total_visits = ?, last_visit = ? WHERE id = ?"
-  );
-  for (const p of patients) {
-    updatePatient.run(p.noShowRate, p.totalVisits, p.lastVisit, p.id);
-  }
-
-  const patientById = new Map(patients.map((p) => [p.id, p]));
   const highRiskPool = [...patients].sort((a, b) => b.noShowRate - a.noShowRate).slice(0, 12);
+
+  // Active appointments per patient, so a patient is never booked twice at the same
+  // time (the database would reject it: appointments_no_patient_overlap).
+  const activeSlots = new Map<string, { start: string; end: string }[]>();
+  const isFree = (patientId: string, start: string, end: string) =>
+    !(activeSlots.get(patientId) ?? []).some((s) => s.start < end && s.end > start);
 
   // ---------- 2. Upcoming appointments (today + 9 days) ----------
   let upcomingSeq = 0;
@@ -508,20 +539,23 @@ function generateAppointments(db: DB, today: string): void {
 
         // Prefer high-risk patients for some of today's remaining slots.
         const riskyPick = dayOffset === 0 && end > statusNow && rand() < 0.22;
-        let pool = riskyPick ? highRiskPool : patients;
-        const available = pool.filter((p) => !usedPatients.has(p.id));
-        if (!available.length) continue;
-        const patient = pick(rand, available);
-        usedPatients.add(patient.id);
-
         if (riskyPick) {
           status = "booked";
           confirmed = false;
         }
+        const active = ACTIVE_STATUSES.includes(status);
+        const pool = riskyPick ? highRiskPool : patients;
+        const available = pool.filter((p) => !usedPatients.has(p.id) && (!active || isFree(p.id, start, end)));
+        if (!available.length) continue;
+        const patient = pick(rand, available);
+        usedPatients.add(patient.id);
+        if (active) activeSlots.set(patient.id, [...(activeSlots.get(patient.id) ?? []), { start, end }]);
 
         const visitType: VisitType = rand() < (riskyPick ? 0.6 : 0.3) ? "first" : "followup";
-        const channel = riskyPick
-          ? (rand() < 0.55 ? "sms" : "call")
+        const channel: Channel = riskyPick
+          ? rand() < 0.55
+            ? "sms"
+            : "call"
           : (weighted(rand, [
               ["whatsapp", 42],
               ["online", 20],
@@ -529,9 +563,7 @@ function generateAppointments(db: DB, today: string): void {
               ["sms", 13],
               ["walkin", 10],
             ]) as Channel);
-        const leadDays = riskyPick
-          ? 21 + Math.floor(rand() * 8)
-          : dayOffset + Math.floor(rand() * 18);
+        const leadDays = riskyPick ? 21 + Math.floor(rand() * 8) : dayOffset + Math.floor(rand() * 18);
         const reschedules = riskyPick ? (rand() < 0.6 ? 1 : 2) : rand() < 0.72 ? 0 : rand() < 0.75 ? 1 : 2;
         const remindersSent = riskyPick
           ? 1
@@ -544,7 +576,7 @@ function generateAppointments(db: DB, today: string): void {
             : 0;
         const notes = rand() < 0.12 ? pick(rand, NOTES_POOL) : "";
 
-        insertAppointment(
+        addAppointment(
           `a_${dayOffset}_${doctor.id}_${upcomingSeq++}`,
           patient,
           doctor,
@@ -559,34 +591,29 @@ function generateAppointments(db: DB, today: string): void {
           confirmed,
           status === "completed" ? Math.floor(rand() * 26) + 3 : null,
           notes,
-          patientById.get(patient.id)?.noShowRate ?? 0,
-          dayOffset
+          patient.noShowRate
         );
       }
     }
   }
 
   // Guarantee a couple of visible no-shows on today's board for the demo.
-  const noShowToday = one<{ c: number }>(
-    db,
-    "SELECT COUNT(*) AS c FROM appointments WHERE status = 'no_show' AND start_time LIKE ?",
-    `${today}%`
-  );
-  if ((noShowToday?.c ?? 0) < 2) {
-    const candidates = all<{ id: string }>(
-      db,
-      "SELECT id FROM appointments WHERE status = 'completed' AND start_time LIKE ? ORDER BY risk_score DESC LIMIT 2",
-      `${today}%`
-    );
-    for (const c of candidates) {
-      run(db, "UPDATE appointments SET status = 'no_show', confirmed = 0 WHERE id = ?", c.id);
-    }
+  const todays = rows.filter((r) => r.startAt.startsWith(today));
+  if (todays.filter((r) => r.status === "no_show").length < 2) {
+    todays
+      .filter((r) => r.status === "completed")
+      .sort((a, b) => b.riskScore - a.riskScore)
+      .slice(0, 2)
+      .forEach((r) => {
+        r.status = "no_show";
+        r.confirmed = false;
+        r.waitMinutes = null;
+      });
   }
 
+  await insertInChunks(rows, 200, (chunk) => db.insert(appointments).values(chunk));
+
   // ---------- 3. Waitlist ----------
-  const waitlistInsert = db.prepare(
-    "INSERT INTO waitlist (id, patient_id, doctor_id, preferred_date, preferred_time, status, created_at) VALUES (?, ?, ?, ?, ?, 'waiting', ?)"
-  );
   const waitPrefs: [number, string][] = [
     [0, "12:00"],
     [1, "10:00"],
@@ -595,9 +622,21 @@ function generateAppointments(db: DB, today: string): void {
     [0, "15:00"],
     [3, "12:00"],
   ];
-  waitPrefs.forEach(([offset, time], i) => {
+  const waiting = new Set<string>();
+  const waitRows = waitPrefs.flatMap(([offset, time], i) => {
     const patient = patients[(i * 7 + 3) % patients.length];
-    const doctor = doctors[i % doctors.length];
-    waitlistInsert.run(`w${i + 1}`, patient.id, doctor.id, addDays(today, offset), time, now);
+    if (waiting.has(patient.id)) return [];
+    waiting.add(patient.id);
+    return [
+      {
+        id: `w${i + 1}`,
+        patientId: patient.id,
+        doctorId: doctors[i % doctors.length].id,
+        preferredDate: addDays(today, offset),
+        preferredTime: time,
+        createdAt: cairo(now),
+      },
+    ];
   });
+  if (waitRows.length) await db.insert(waitlist).values(waitRows);
 }

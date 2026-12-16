@@ -55,7 +55,7 @@ Actions are always supportive, never punitive: the system never refuses a bookin
 Health data is sensitive, so the app was designed in line with the principles of Egypt's Personal Data Protection Law (No. 151 of 2020). It is **not** certified, and real-world use would need a legal review.
 
 - **Data minimization:** the risk model uses no diagnoses or medical details.
-- **Explicit consent** is recorded separately for contact (WhatsApp/SMS) and for analysis; reminders are blocked without contact consent.
+- **Explicit, opt-in consent** is recorded separately for contact (WhatsApp/SMS) and for analysis; nothing is assumed at registration, and reminders are blocked without contact consent.
 - **Masked phone numbers** in the interface.
 - **Audit log** of logins, patient-file views, bookings, status changes and settings changes.
 - **Synthetic data only:** every patient, doctor and appointment in the demo is generated.
@@ -65,15 +65,27 @@ Health data is sensitive, so the app was designed in line with the principles of
 ## Tech stack
 
 - **Next.js 16** (App Router, server components, route handlers) and **React 19**
-- **TypeScript**
+- **TypeScript** (strict)
+- **PostgreSQL** with **Drizzle ORM** and versioned SQL migrations ([Neon](https://neon.tech) in production, [PGlite](https://pglite.dev) for zero-setup local development)
+- **Zod** for validating every API input
 - **Tailwind CSS 4**, with the Cairo font and a full RTL layout
-- **SQLite** through Node's built-in `node:sqlite` (no ORM, no external database)
 - **Recharts** for charts, **lucide-react** for icons
 - Cookie sessions signed with HMAC-SHA256
 
+## Data integrity
+
+The database enforces the rules that matter, so a bug or a race in application code cannot break them:
+
+- **No double booking, even under concurrency.** Two PostgreSQL exclusion constraints reject any active appointment that overlaps another one for the same doctor or the same patient ([`drizzle/0001_booking_constraints.sql`](drizzle/0001_booking_constraints.sql)). The API also checks first to give a friendly message, but the constraint is the guarantee: six simultaneous requests for the same slot produce exactly one booking.
+- **Foreign keys, enums and CHECK constraints** on every table: an appointment cannot point to a missing patient, a status or role cannot be misspelled, an appointment cannot end before it starts, a doctor account must be linked to a doctor profile.
+- **Patient statistics are computed, not stored.** No-show rate, visit count and last visit are derived from the appointments table on every read, so they can never drift out of date.
+- **Booking rules** ([`lib/rules.ts`](lib/rules.ts)): a slot must be on the doctor's working day, inside working hours, on the slot grid, not in the past and at most 180 days ahead.
+- **Status workflow:** only valid transitions are accepted (for example, a no-show cannot be recorded before the appointment time, and a completed visit is final). The UI offers only the transitions the server allows.
+- **Time zones:** appointment times are stored as clinic wall-clock time (`timestamp`, Africa/Cairo), because a 10:00 appointment must stay at 10:00 even if DST rules change; event times (`created_at`) are absolute instants (`timestamptz`).
+
 ## Running locally
 
-Requires **Node.js 22.13 or later** (Node 24 recommended) for `node:sqlite`.
+Requires **Node.js 20.9 or later**. No database installation is needed.
 
 ```bash
 git clone https://github.com/JomanaEssmat/smartClinic.git
@@ -82,20 +94,36 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. The database is created and filled with demo data on the first request.
+Open http://localhost:3000. On the first request, a local PostgreSQL database (PGlite) is created in `.data/pglite`, migrated and filled with demo data. Your bookings persist between restarts.
+
+| Command | What it does |
+|---|---|
+| `npm run db:seed` | Replace all data with a fresh demo dataset. Stop `npm run dev` first when using the local database. |
+| `npm run db:migrate` | Apply pending migrations (needed for a real PostgreSQL database). |
+| `npm run db:generate` | Create a new migration after changing [`lib/db/schema.ts`](lib/db/schema.ts). |
+| `npm run db:studio` | Browse a PostgreSQL database in Drizzle Studio. |
+| `npm run typecheck` | Type-check the project. |
 
 ### Environment variables
 
+Copy [`.env.example`](.env.example) to `.env.local` (never committed).
+
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | `file:./db/custom.db` | SQLite file path. On Vercel the app always uses `/tmp`, because that is the only writable folder. |
+| `DATABASE_URL` | local PGlite in `.data/pglite` | `postgresql://...` for a real database (required in production). |
 | `SESSION_SECRET` | built-in demo value | Secret used to sign session cookies. **Set your own value in any deployment.** |
+| `DEMO_MODE` | off | `true` only for the public demo: regenerates the synthetic appointments once per clinic day. Never set it for a real clinic. |
 
-Generate a secret with:
+## Deploying (Vercel + Neon)
 
-```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
-```
+1. Create a PostgreSQL database on [Neon](https://neon.tech) and copy its **pooled** connection string.
+2. From your machine, create the tables and (for a demo) load demo data:
+   ```bash
+   DATABASE_URL="postgresql://..." npm run db:migrate
+   DATABASE_URL="postgresql://..." npm run db:seed -- --yes
+   ```
+3. In the Vercel project settings, set `DATABASE_URL`, `SESSION_SECRET` and, for the public demo, `DEMO_MODE=true`.
+4. Run `npm run db:migrate` against the production database whenever a new migration is added.
 
 ## Project structure
 
@@ -107,24 +135,30 @@ app/
 components/
   app/            Feature components (booking drawer, appointment card, charts, app shell, ...)
   ui/             Design-system primitives (button, card, dialog, drawer, tabs, toast, risk badge, ...)
+drizzle/          SQL migrations (generated, plus hand-written constraints)
 lib/
-  db.ts           SQLite connection and schema
-  seed.ts         Synthetic demo-data generator
-  queries.ts      Data access, booking rules, dashboard aggregations
+  db/schema.ts    Tables, enums, indexes and constraints
+  db/index.ts     Connection (PostgreSQL or PGlite) and demo-mode refresh
+  queries.ts      Data access, booking, dashboard aggregations
+  rules.ts        Booking and status-transition rules (pure, shared with the UI)
+  validation.ts   Zod schemas for every API input
   ml.ts           No-show risk scoring and explanations
+  seed.ts         Synthetic demo-data generator
   auth.ts         Sessions and role permissions
+scripts/          db:migrate and db:seed
 ```
 
 ## Demo data
 
-The demo regenerates its appointments each day so the boards always show a realistic "today". Bookings you make in the demo are therefore reset the next day. On Vercel, the database also resets whenever the server restarts.
+Every patient, doctor and appointment is synthetic. In a local database the demo is loaded once and your changes are kept. The public demo runs with `DEMO_MODE=true`, which regenerates the appointments once per clinic day so the boards always show a realistic "today".
 
 ## Roadmap
 
 - Train the risk model on the public *Medical Appointment No Shows* dataset plus synthetic data, and report PR-AUC, recall at top-k and calibration
-- Stronger authentication: salted password hashing (scrypt), expiring sessions, lockout after failed attempts
+- Stronger authentication: salted password hashing (argon2/scrypt), expiring and revocable sessions, lockout after failed attempts
+- Management screens for doctors, schedules and users
+- Real WhatsApp/SMS reminders with one-click confirm/reschedule links
 - Automatic offer of cancelled slots to the waitlist
 - Duplicate-patient detection
+- Automated tests (unit and end-to-end) and CI
 - English interface toggle
-- One-click WhatsApp confirm/reschedule links
-- Persistent hosted database (for example Turso or PostgreSQL)

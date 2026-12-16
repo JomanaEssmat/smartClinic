@@ -7,6 +7,7 @@ import { Dialog } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input, Textarea } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
 import { useToast } from "@/components/ui/toast";
 import type { Channel } from "@/lib/types";
 
@@ -23,8 +24,10 @@ export function CreatePatientDialog({
   const { toast } = useToast();
   const [name, setName] = React.useState("");
   const [phone, setPhone] = React.useState("");
-  const [birthYear, setBirthYear] = React.useState("1990");
-  const [gender, setGender] = React.useState<"male" | "female">("male");
+  const [birthYear, setBirthYear] = React.useState("");
+  const [gender, setGender] = React.useState<"" | "male" | "female">("");
+  const [consentContact, setConsentContact] = React.useState(false);
+  const [consentAnalysis, setConsentAnalysis] = React.useState(false);
   const [channel, setChannel] = React.useState<Channel>("whatsapp");
   const [notes, setNotes] = React.useState("");
   const [saving, setSaving] = React.useState(false);
@@ -34,8 +37,10 @@ export function CreatePatientDialog({
     if (!open) return;
     setName("");
     setPhone("");
-    setBirthYear("1990");
-    setGender("male");
+    setBirthYear("");
+    setGender("");
+    setConsentContact(false);
+    setConsentAnalysis(false);
     setChannel("whatsapp");
     setNotes("");
     setError("");
@@ -55,9 +60,11 @@ export function CreatePatientDialog({
         body: JSON.stringify({
           name: name.trim(),
           phone: phone.trim(),
-          birthYear: Number(birthYear) || 1990,
-          gender,
+          birthYear: birthYear.trim() || null,
+          gender: gender || null,
           channelPref: channel,
+          consentContact,
+          consentAnalysis,
           notes,
         }),
       });
@@ -112,8 +119,9 @@ export function CreatePatientDialog({
             placeholder="01xxxxxxxxx"
           />
           <Input
-            label="سنة الميلاد"
+            label="سنة الميلاد (اختياري)"
             dir="ltr"
+            inputMode="numeric"
             value={birthYear}
             onChange={(e) => setBirthYear(e.target.value)}
             placeholder="1990"
@@ -123,8 +131,9 @@ export function CreatePatientDialog({
           <Select
             label="النوع"
             value={gender}
-            onChange={(e) => setGender(e.target.value as "male" | "female")}
+            onChange={(e) => setGender(e.target.value as "" | "male" | "female")}
           >
+            <option value="">غير محدد</option>
             <option value="male">ذكر</option>
             <option value="female">أنثى</option>
           </Select>
@@ -150,11 +159,47 @@ export function CreatePatientDialog({
             {error}
           </p>
         )}
+        <div className="space-y-2 rounded-xl border border-line bg-slate-50/60 p-3">
+          <ConsentRow
+            label="وافق المريض على التواصل"
+            hint="تذكيرات واتساب / SMS / مكالمات"
+            checked={consentContact}
+            onChange={setConsentContact}
+          />
+          <ConsentRow
+            label="وافق المريض على تحليل بيانات الحضور"
+            hint="لتحسين توقع عدم الحضور"
+            checked={consentAnalysis}
+            onChange={setConsentAnalysis}
+          />
+        </div>
         <p className="text-[10px] leading-relaxed text-ink-muted">
-          يتم تسجيل الموافقة على التواصل والتحليل افتراضيًا، ويمكن تعديلها من ملف المريض.
+          لا تُسجَّل أي موافقة إلا إذا وافق المريض صراحةً، ويمكن تعديلها لاحقًا من ملف المريض.
         </p>
         {saving && <Loader2 className="hidden" />}
       </div>
     </Dialog>
+  );
+}
+
+function ConsentRow({
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  label: string;
+  hint: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-3">
+      <div>
+        <p className="text-xs font-semibold text-ink">{label}</p>
+        <p className="text-[10px] text-ink-muted">{hint}</p>
+      </div>
+      <Switch checked={checked} onChange={onChange} label={label} />
+    </div>
   );
 }

@@ -16,16 +16,18 @@ export default async function DoctorsPage() {
   const user = await getCurrentUser();
   if (!user) redirect("/login");
 
-  const allDoctors = listDoctors();
+  const [allDoctors, branches] = await Promise.all([listDoctors(), listBranches()]);
   const doctors = allDoctors.filter((d) => user.role !== "doctor" || d.id === user.doctorId);
-  const branches = listBranches();
   const today = todayStr();
 
   const weekStart = addDays(today, -((weekdayOf(today) + 1) % 7));
-  const weekAppointments = listAppointments({
-    from: `${weekStart} 00:00`,
-    to: `${addDays(weekStart, 6)} 23:59`,
-  });
+  const [weekAppointments, todayAll] = await Promise.all([
+    listAppointments({
+      from: `${weekStart} 00:00`,
+      to: `${addDays(weekStart, 6)} 23:59`,
+    }),
+    listAppointments({ date: today }),
+  ]);
 
   return (
     <div className="space-y-5">
@@ -40,7 +42,7 @@ export default async function DoctorsPage() {
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {doctors.map((doctor) => {
-          const todayAppts = listAppointments({ date: today, doctorId: doctor.id });
+          const todayAppts = todayAll.filter((a) => a.doctorId === doctor.id);
           const remaining = todayAppts.filter((a) =>
             ["booked", "confirmed", "arrived", "in_consultation"].includes(a.status)
           ).length;

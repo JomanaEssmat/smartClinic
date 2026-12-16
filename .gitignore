@@ -7,3 +7,13 @@ build/
 .env*.local
 db/*.db
 db/*.db-journal
+
+# Local PostgreSQL (PGlite) data
+.data/
+
+# Environment: commit only the example
+.env*
+!.env.example
+
+# Old SQLite database (no longer used)
+/db/

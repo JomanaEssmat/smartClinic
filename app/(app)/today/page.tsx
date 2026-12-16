@@ -26,10 +26,15 @@ export default async function TodayPage() {
   if (!user) redirect("/login");
 
   const today = todayStr();
-  const doctors = listDoctors().filter(
+  const [allDoctors, allToday, waitlist, todayStats] = await Promise.all([
+    listDoctors(),
+    listAppointments({ date: today }),
+    listWaitlist(),
+    getTodayStats(),
+  ]);
+  const doctors = allDoctors.filter(
     (d) => user.role !== "doctor" || d.id === user.doctorId
   );
-  const allToday = listAppointments({ date: today });
   const appointments = allToday.filter(
     (a) => user.role !== "doctor" || a.doctorId === user.doctorId
   );
@@ -42,8 +47,7 @@ export default async function TodayPage() {
         remaining: appointments.filter((a) => ["booked", "confirmed"].includes(a.status)).length,
         completed: appointments.filter((a) => a.status === "completed").length,
       }
-    : getTodayStats();
-  const waitlist = listWaitlist();
+    : todayStats;
 
   const needsFollowUp = appointments
     .filter(

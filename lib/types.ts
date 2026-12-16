@@ -30,6 +30,9 @@ export interface Branch {
   phone: string;
 }
 
+/** Working hours per weekday, keyed "0".."6" (0 = Sunday). Missing day = day off. */
+export type WeeklySchedule = Record<string, { start: string; end: string }>;
+
 export interface Doctor {
   id: string;
   name: string;
@@ -39,7 +42,7 @@ export interface Doctor {
   durationMin: number;
   color: string;
   maxPerDay: number;
-  schedule: Record<string, { start: string; end: string }>;
+  schedule: WeeklySchedule;
 }
 
 export interface Patient {
@@ -47,8 +50,8 @@ export interface Patient {
   name: string;
   phone: string;
   nationalId: string;
-  birthYear: number;
-  gender: "male" | "female";
+  birthYear: number | null;
+  gender: "male" | "female" | null;
   channelPref: Channel;
   consentContact: boolean;
   consentAnalysis: boolean;

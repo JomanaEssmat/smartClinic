@@ -1,7 +1,6 @@
 import { notFound, redirect } from "next/navigation";
 import { getCurrentUser } from "@/lib/auth";
-import { getDb, one } from "@/lib/db";
-import { getPatient, listAppointments, listDoctors, logAction } from "@/lib/queries";
+import { doctorHasPatient, getPatient, listAppointments, listDoctors, logAction } from "@/lib/queries";
 import { nowStamp, todayStr } from "@/lib/time";
 import { PatientProfile } from "@/components/app/patient-profile";
 
@@ -12,18 +11,13 @@ export default async function PatientPage({ params }: { params: Promise<{ id: st
   if (!user) redirect("/login");
 
   const { id } = await params;
-  const patient = getPatient(id);
+  const patient = await getPatient(id);
   if (!patient) notFound();
 
   if (user.role === "doctor") {
-    const allowed = one(
-      getDb(),
-      "SELECT id FROM appointments WHERE patient_id = ? AND doctor_id = ? LIMIT 1",
-      id,
-      user.doctorId
-    );
+    const allowed = user.doctorId ? await doctorHasPatient(user.doctorId, id) : false;
     if (!allowed) {
-      logAction(
+      await logAction(
         user.id,
         user.name,
         user.role,
@@ -36,23 +30,24 @@ export default async function PatientPage({ params }: { params: Promise<{ id: st
     }
   }
 
-  logAction(user.id, user.name, user.role, "عرض ملف مريض", "patient", id, `عرض ملف ${patient.name}`);
+  await logAction(user.id, user.name, user.role, "عرض ملف مريض", "patient", id, `عرض ملف ${patient.name}`);
 
-  const visits = listAppointments({ patientId: id, to: `${todayStr()} 23:59` }).filter((a) =>
-    ["completed", "no_show", "cancelled"].includes(a.status)
-  );
-  const upcoming = listAppointments({
-    patientId: id,
-    from: nowStamp(),
-    statuses: ["booked", "confirmed"],
-  });
+  const [visits, upcoming, doctors] = await Promise.all([
+    listAppointments({
+      patientId: id,
+      to: `${todayStr()} 23:59`,
+      statuses: ["completed", "no_show", "cancelled"],
+    }),
+    listAppointments({ patientId: id, from: nowStamp(), statuses: ["booked", "confirmed"] }),
+    listDoctors(),
+  ]);
 
   return (
     <PatientProfile
       patient={patient}
       visits={visits}
       upcoming={upcoming}
-      doctors={listDoctors()}
+      doctors={doctors}
     />
   );
 }

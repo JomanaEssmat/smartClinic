@@ -6,17 +6,8 @@ import { ChevronDown, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { STATUS_CLASSES, STATUS_LABEL } from "@/lib/format";
 import { useToast } from "@/components/ui/toast";
+import { STATUS_TRANSITIONS } from "@/lib/rules";
 import type { AppointmentStatus } from "@/lib/types";
-
-const ORDER: AppointmentStatus[] = [
-  "booked",
-  "confirmed",
-  "arrived",
-  "in_consultation",
-  "completed",
-  "no_show",
-  "cancelled",
-];
 
 export function StatusMenu({
   appointmentId,
@@ -41,6 +32,9 @@ export function StatusMenu({
     document.addEventListener("mousedown", handler);
     return () => document.removeEventListener("mousedown", handler);
   }, [open]);
+
+  // The current status first, then the statuses it may move to (see lib/rules.ts).
+  const options: AppointmentStatus[] = [status, ...STATUS_TRANSITIONS[status]];
 
   async function change(next: AppointmentStatus) {
     setOpen(false);
@@ -73,7 +67,7 @@ export function StatusMenu({
     <div className="relative" ref={ref}>
       <button
         onClick={() => setOpen((v) => !v)}
-        disabled={pending}
+        disabled={pending || options.length === 1}
         className={cn(
           "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
           STATUS_CLASSES[status],
@@ -85,7 +79,7 @@ export function StatusMenu({
       </button>
       {open && (
         <div className="absolute inset-x-0 bottom-full z-30 mb-1 overflow-hidden rounded-xl border border-line bg-white p-1 shadow-float animate-dialog">
-          {ORDER.map((s) => (
+          {options.map((s) => (
             <button
               key={s}
               onClick={() => change(s)}
