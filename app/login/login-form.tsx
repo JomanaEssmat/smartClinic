@@ -184,7 +184,7 @@ export function BrandPanel() {
               </div>
             </div>
             <span className="rounded-full border border-rose-300/30 bg-rose-400/15 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
-              خطورة مرتفعة · 78%
+              خطورة مرتفعة · 53%
             </span>
           </div>
           <p className="mt-3 text-[11px] leading-relaxed text-brand-100/70">

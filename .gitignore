@@ -17,3 +17,8 @@ db/*.db-journal
 
 # Old SQLite database (no longer used)
 /db/
+
+# Test output
+/test-results/
+/playwright-report/
+/blob-report/

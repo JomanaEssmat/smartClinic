@@ -119,6 +119,8 @@ export function StatusMenu({
       </Dialog>
       <button
         onClick={() => setOpen((v) => !v)}
+        aria-haspopup="menu"
+        aria-expanded={open}
         disabled={pending || options.length === 1}
         className={cn(
           "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
@@ -130,10 +132,15 @@ export function StatusMenu({
         <ChevronDown className="h-3 w-3 opacity-60" />
       </button>
       {open && (
-        <div className="absolute inset-x-0 bottom-full z-30 mb-1 overflow-hidden rounded-xl border border-line bg-white p-1 shadow-float animate-dialog">
+        <div
+          role="menu"
+          aria-label="تغيير حالة الموعد"
+          className="absolute inset-x-0 bottom-full z-30 mb-1 overflow-hidden rounded-xl border border-line bg-white p-1 shadow-float animate-dialog"
+        >
           {options.map((s) => (
             <button
               key={s}
+              role="menuitem"
               onClick={() => change(s)}
               className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-right text-xs text-ink hover:bg-slate-50"
             >

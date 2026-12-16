@@ -1,5 +1,7 @@
 # SmartClinic — سمارت كلينيك
 
+[![CI](https://github.com/JomanaEssmat/smartClinic/actions/workflows/ci.yml/badge.svg)](https://github.com/JomanaEssmat/smartClinic/actions/workflows/ci.yml)
+
 **Arabic-first clinic management with no-show risk prediction.**
 
 Every missed appointment is a doctor's idle time, lost revenue, and a slot another patient needed. SmartClinic flags the appointments most likely to be missed, explains why in plain language, and suggests a supportive action (a reminder, a confirmation call, or a backup from the waitlist) before the slot is lost.
@@ -79,6 +81,7 @@ Health data is sensitive, so the app was designed in line with the principles of
 - **Tailwind CSS 4**, with the Cairo font and a full RTL layout
 - **Recharts** for charts, **lucide-react** for icons
 - Server-side sessions stored in PostgreSQL, scrypt password hashing
+- **Vitest** (unit + integration against real PostgreSQL), **Playwright** (end-to-end), **GitHub Actions** CI
 
 ## Security
 
@@ -123,6 +126,9 @@ Open http://localhost:3000. On the first request, a local PostgreSQL database (P
 | `npm run db:generate` | Create a new migration after changing [`lib/db/schema.ts`](lib/db/schema.ts). |
 | `npm run db:studio` | Browse a PostgreSQL database in Drizzle Studio. |
 | `npm run typecheck` | Type-check the project. |
+| `npm test` | Unit and integration tests (see [Testing](#testing)). |
+| `npm run test:e2e` | End-to-end tests in a real browser; run `npm run build` first. |
+| `npm run ml:train` | Retrain the risk model from `.data/KaggleV2-May-2016.csv` and regenerate the model card. |
 
 ### Environment variables
 
@@ -133,6 +139,16 @@ Copy [`.env.example`](.env.example) to `.env.local` (never committed).
 | `DATABASE_URL` | local PGlite in `.data/pglite` | `postgresql://...` for a real database (required in production). |
 | `DEMO_MODE` | off | `true` only for the public demo: regenerates the synthetic appointments once per clinic day. Never set it for a real clinic. |
 | `APP_URL` | the address in use | Public address put in patient confirm/cancel links, e.g. `https://clinic.example.com`. |
+
+## Testing
+
+| Layer | Tool | What it covers |
+|---|---|---|
+| Unit ([`tests/unit`](tests/unit)) | Vitest | Booking and status rules, date arithmetic across midnight and DST, input validation (Arabic digits, phone formats, schedules), the risk model (matches the trained weights, monotonic in lead time and history, confirmation lowers risk, demographics ignored), password hashing and legacy upgrade, message templates. |
+| Integration ([`tests/integration`](tests/integration)) | Vitest + PGlite | The real data layer on a fresh, migrated PostgreSQL per file: six simultaneous bookings for one slot produce exactly one; the exclusion constraints reject overlaps even when the API is bypassed, while back-to-back slots are allowed; foreign keys and CHECKs; the status workflow and cancellation freeing a slot; rescheduling; reminder links (only the token hash is stored, links expire, the patient's action is audited); the waitlist offer and booking. |
+| End-to-end ([`e2e`](e2e)) | Playwright | A production build in Chromium: login and logout, role-protected pages, CSRF rejection, booking through the drawer, status changes, a patient confirming from their reminder link in a signed-out browser, an admin creating an account that can then sign in. |
+
+[GitHub Actions](.github/workflows/ci.yml) runs the type check, all tests, a check that every schema change has a migration, the production build and the end-to-end suite on every push and pull request.
 
 ## Deploying (Vercel + Neon)
 
@@ -150,7 +166,9 @@ Copy [`.env.example`](.env.example) to `.env.local` (never committed).
 ```
 app/
   (app)/          Signed-in pages: today, appointments, patients, doctors, risk, dashboard, settings
-  api/            Route handlers: auth, appointments, patients, risk actions, settings, CSV export, scoring
+  api/            Route handlers: auth, users, doctors, appointments, patients, waitlist, risk actions,
+                  settings, CSV export, scoring, public patient links
+  c/[token]/      Public page where a patient confirms or cancels from a reminder
   login/          Login page
 components/
   app/            Feature components (booking drawer, appointment card, charts, app shell, ...)
@@ -162,10 +180,15 @@ lib/
   queries.ts      Data access, booking, dashboard aggregations
   rules.ts        Booking and status-transition rules (pure, shared with the UI)
   validation.ts   Zod schemas for every API input
-  ml.ts           No-show risk scoring and explanations
+  ml.ts           No-show risk scoring and explanations (weights in ml-model.json)
+  ml-features.ts  Features shared by training and scoring
+  messaging.ts    WhatsApp/SMS reminder messages
   seed.ts         Synthetic demo-data generator
   auth.ts         Sessions and role permissions
-scripts/          db:migrate and db:seed
+scripts/          db:migrate, db:seed, ml:train, e2e server
+tests/            Vitest unit and integration tests
+e2e/              Playwright end-to-end tests
+docs/             Model card and screenshots
 ```
 
 ## Demo data
@@ -177,5 +200,4 @@ Every patient, doctor and appointment is synthetic. In a local database the demo
 - Retrain the risk model on a clinic's own outcomes once enough have accumulated, and re-estimate the hand-set adjustments
 - Automatic reminder sending through the WhatsApp Business API (today: one tap by reception)
 - Duplicate-patient detection
-- Automated tests (unit and end-to-end) and CI
 - English interface toggle
