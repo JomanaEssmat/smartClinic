@@ -6,7 +6,7 @@
 
 Every missed appointment is a doctor's idle time, lost revenue, and a slot another patient needed. SmartClinic flags the appointments most likely to be missed, explains why in plain language, and suggests a supportive action (a reminder, a confirmation call, or a backup from the waitlist) before the slot is lost.
 
-**Live demo:** https://smart-clinic-flame.vercel.app — use the one-click role buttons on the login page (password for every demo account: `demo1234`).
+**Live:** https://smart-clinic-flame.vercel.app — sign in with one click as any of the four roles on the login page.
 
 ## Highlights
 
@@ -47,7 +47,7 @@ Every missed appointment is a doctor's idle time, lost revenue, and a slot anoth
 
 Access is enforced in the API routes, not only hidden in the UI.
 
-| Role | Demo account | Can access |
+| Role | Account | Can access |
 |---|---|---|
 | Admin | `admin@smartclinic.ai` | Everything, including users, roles and the audit log |
 | Clinic manager | `manager@smartclinic.ai` | Analytics, reports, risk center, settings |
@@ -84,7 +84,7 @@ Health data is sensitive, so the app was designed in line with the principles of
 - **Explicit, opt-in consent** is recorded separately for contact (WhatsApp/SMS) and for analysis; nothing is assumed at registration, and reminders are blocked without contact consent.
 - **Masked phone numbers** in the interface.
 - **Audit log** of logins, patient-file views, bookings, status changes and settings changes.
-- **Synthetic data only:** every patient, doctor and appointment in the demo is generated.
+- **No real patient data:** the hosted instance runs on fictional sample records (see [Sample data](#sample-data)).
 
 ![Analytics dashboard](docs/screenshots/dashboard.png)
 
@@ -107,7 +107,7 @@ Health data is sensitive, so the app was designed in line with the principles of
 - **CSRF:** `proxy.ts` rejects state-changing API requests whose `Origin` is another site; cookies are `HttpOnly`, `SameSite=Lax` and `Secure` in production.
 - **Account changes end sessions:** resetting a user's password or deactivating them signs them out everywhere; changing your own password signs out every other device.
 - **Patient links** carry a random 192-bit token; only its SHA-256 hash is stored, the link stops working when the appointment starts, it can only confirm or cancel that one appointment, and the page is `noindex` with no referrer.
-- **Least privilege** checked in every route handler, not only in the UI; only admins manage users and roles. On the public demo, the four shared demo accounts cannot have their password, role or status changed.
+- **Least privilege** checked in every route handler, not only in the UI; only admins manage users and roles. On the public instance, the four shared role accounts cannot have their password, role or status changed.
 - **Security headers:** `X-Frame-Options: DENY`, `nosniff`, HSTS, a strict referrer policy.
 - **Input validation** with Zod on every API route, and CSV export cells are escaped against formula injection.
 
@@ -133,11 +133,11 @@ npm install
 npm run dev
 ```
 
-Open http://localhost:3000. On the first request, a local PostgreSQL database (PGlite) is created in `.data/pglite`, migrated and filled with demo data. Your bookings persist between restarts.
+Open http://localhost:3000. On the first request, a local PostgreSQL database (PGlite) is created in `.data/pglite`, migrated and filled with sample data. Your bookings persist between restarts.
 
 | Command | What it does |
 |---|---|
-| `npm run db:seed` | Replace all data with a fresh demo dataset. Stop `npm run dev` first when using the local database. |
+| `npm run db:seed` | Replace all data with a fresh sample dataset. Stop `npm run dev` first when using the local database. |
 | `npm run db:migrate` | Apply pending migrations (needed for a real PostgreSQL database). |
 | `npm run db:generate` | Create a new migration after changing [`lib/db/schema.ts`](lib/db/schema.ts). |
 | `npm run db:studio` | Browse a PostgreSQL database in Drizzle Studio. |
@@ -154,7 +154,7 @@ Copy [`.env.example`](.env.example) to `.env.local` (never committed).
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | local PGlite in `.data/pglite` | `postgresql://...` for a real database (required in production). |
-| `DEMO_MODE` | off | `true` only for the public demo: regenerates the synthetic appointments once per clinic day. Never set it for a real clinic. |
+| `DEMO_MODE` | off | `true` only for the public instance: regenerates the sample appointments once per clinic day and protects the shared role accounts. Never set it for a real clinic. |
 | `APP_URL` | the address in use | Public address put in patient confirm/cancel links, e.g. `https://clinic.example.com`. |
 
 ## Testing
@@ -170,9 +170,9 @@ Copy [`.env.example`](.env.example) to `.env.local` (never committed).
 ## Deploying (Vercel + Neon)
 
 1. Create a PostgreSQL database on [Neon](https://neon.tech) and copy its **pooled** connection string.
-2. In the Vercel project settings, set `DATABASE_URL` and, for the public demo, `DEMO_MODE=true`.
+2. In the Vercel project settings, set `DATABASE_URL` and, for a public instance, `DEMO_MODE=true`.
 3. Push to `main`. Vercel runs `npm run db:migrate && npm run build` ([`vercel.json`](vercel.json)), so new migrations are applied on every deploy.
-4. For a demo, load the demo data once from your machine (PowerShell):
+4. To start with sample data, load it once from your machine (PowerShell):
    ```powershell
    $env:DATABASE_URL="postgresql://..."
    npm run db:seed -- --yes
@@ -193,14 +193,14 @@ components/
 drizzle/          SQL migrations (generated, plus hand-written constraints)
 lib/
   db/schema.ts    Tables, enums, indexes and constraints
-  db/index.ts     Connection (PostgreSQL or PGlite) and demo-mode refresh
+  db/index.ts     Connection (PostgreSQL or PGlite) and daily sample-data refresh
   queries.ts      Data access, booking, dashboard aggregations
   rules.ts        Booking and status-transition rules (pure, shared with the UI)
   validation.ts   Zod schemas for every API input
   ml.ts           No-show risk scoring and explanations (weights in ml-model.json)
   ml-features.ts  Features shared by training and scoring
   messaging.ts    WhatsApp/SMS reminder messages
-  seed.ts         Synthetic demo-data generator
+  seed.ts         Sample-data generator
   auth.ts         Sessions and role permissions
 scripts/          db:migrate, db:seed, ml:train, e2e server
 tests/            Vitest unit and integration tests
@@ -208,9 +208,9 @@ e2e/              Playwright end-to-end tests
 docs/             Model card and screenshots
 ```
 
-## Demo data
+## Sample data
 
-Every patient, doctor and appointment is synthetic. In a local database the demo is loaded once and your changes are kept. The public demo runs with `DEMO_MODE=true`, which regenerates the appointments once per clinic day so the boards always show a realistic "today".
+The patients, doctors and appointments you see are fictional sample records; no real patient data is stored. In a local database they are loaded once and your changes are kept. The public instance runs with `DEMO_MODE=true`, which regenerates the appointments once per clinic day so the boards always show a realistic "today".
 
 ## Roadmap
 

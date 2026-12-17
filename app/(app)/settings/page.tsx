@@ -146,7 +146,7 @@ export default async function SettingsPage({
                           {u.active ? "نشط" : "موقوف"}
                         </span>
                         {isProtectedDemoUser(u.id) && (
-                          <span className="ms-1.5 text-[9px] text-ink-muted">حساب تجريبي محمي</span>
+                          <span className="ms-1.5 text-[9px] text-ink-muted">حساب أساسي محمي</span>
                         )}
                       </td>
                       {isAdmin && (

@@ -14,7 +14,7 @@ export async function PATCH(req: NextRequest, { params }: { params: Promise<{ id
   if (id === user.id) {
     return jsonError("لا يمكنك تعديل حسابك من هنا. لتغيير كلمة المرور استخدم «تغيير كلمة المرور»", 400);
   }
-  if (isProtectedDemoUser(id)) return jsonError("حسابات العرض التجريبي محمية ولا يمكن تعديلها", 403);
+  if (isProtectedDemoUser(id)) return jsonError("الحسابات الأساسية للعيادة محمية ولا يمكن تعديلها", 403);
 
   const target = await getManagedUser(id);
   if (!target) return jsonError("المستخدم غير موجود", 404);

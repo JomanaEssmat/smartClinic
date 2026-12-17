@@ -9,7 +9,7 @@ import { changePasswordSchema } from "@/lib/validation";
 export async function POST(req: NextRequest) {
   const user = await getCurrentUser();
   if (!user) return jsonError("غير مسجل الدخول", 401);
-  if (isProtectedDemoUser(user.id)) return jsonError("لا يمكن تغيير كلمة مرور حسابات العرض التجريبي", 403);
+  if (isProtectedDemoUser(user.id)) return jsonError("لا يمكن تغيير كلمة مرور الحسابات الأساسية للعيادة", 403);
 
   const parsed = await parseBody(req, changePasswordSchema);
   if (!parsed.ok) return parsed.response;
